@@ -2,7 +2,7 @@
 """
 pickup — Cross-agent local session finder, outline extractor, and full/range reader.
 
-Supports macOS local stores out of the box (read-only, zero index DB, zero daemon):
+Supports local stores on macOS, Linux, and Windows (read-only, zero index DB, zero daemon):
   - Antigravity (~/.gemini/antigravity)
   - Codex       (~/.codex/sessions, ~/.codex/archived_sessions)
   - Claude Code (~/.claude/projects)
@@ -23,7 +23,6 @@ import json
 import os
 import pathlib
 import re
-import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -31,18 +30,89 @@ import sys
 import tempfile
 from dataclasses import asdict, dataclass, field
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 import pickup_extra
 import pickup_pi
 import pickup_paging
-from pickup_scan import QueryPrefilter, ScanReport, ZstdReader, jsonl_byte_lines, zstd_library
+from pickup_scan import QueryPrefilter, ScanReport, ZstdReader, jsonl_byte_lines, zstd_command, zstd_library
 
 try:
     from compression import zstd
 except ImportError:
     zstd = None
 
-HOME = pathlib.Path.home()
+DEFAULT_HOME = pathlib.Path.home()
+HOME = DEFAULT_HOME
+IS_WINDOWS = os.name == "nt"
+WINDOWS_DRIVE = re.compile(r"^[a-zA-Z]:")
+
+
+def expand_home(path):
+    if path.parts and path.parts[0] == "~":
+        return HOME.joinpath(*path.parts[1:])
+    return path.expanduser()
+
+
+def configured_directory(name):
+    value = os.environ.get(name)
+    return expand_home(pathlib.Path(value)) if value else None
+
+
+def windows_appdata():
+    if not IS_WINDOWS:
+        return []
+    roots = []
+    for var, folder in (("LOCALAPPDATA", "Local"), ("APPDATA", "Roaming")):
+        default = HOME / "AppData" / folder
+        root = configured_directory(var)
+        # Redirected shell folders are valid for the current profile. An
+        # alternate HOME (such as a test fixture) must stay isolated.
+        if root is None or (HOME != DEFAULT_HOME and
+                            not pathlib.Path(os.path.abspath(root)).is_relative_to(os.path.abspath(HOME))):
+            root = default
+        roots.append(root)
+    return list(dict.fromkeys(roots))
+
+
+def store_dirs(*profile_paths, appdata_paths=()):
+    paths = [HOME / path for path in profile_paths]
+    paths.extend(root / path for root in windows_appdata() for path in (*profile_paths, *appdata_paths))
+    return list(dict.fromkeys(paths))
+
+
+def unique_paths(paths):
+    seen = set()
+    for path in paths:
+        resolved = path.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            yield path
+
+
+def workspace_path(path):
+    if IS_WINDOWS or WINDOWS_DRIVE.match(path) or path.startswith(("\\\\", "//")):
+        return pathlib.PureWindowsPath(path)
+    return pathlib.PurePosixPath(path)
+
+
+def workspace_matches(path, project):
+    if not path:
+        return False
+    normalized = workspace_path(path)
+    if isinstance(normalized, pathlib.PureWindowsPath):
+        project = project.replace("\\", "/")
+    return project in normalized.as_posix().lower()
+
+
+def record_key(path):
+    if isinstance(path, pathlib.PureWindowsPath):
+        home = pathlib.PureWindowsPath(HOME)
+        relative = path.relative_to(home) if path.is_relative_to(home) else path
+        key = relative.as_posix().lower()
+    else:
+        key = path.relative_to(HOME) if path.is_relative_to(HOME) else path
+    return hashlib.sha256(os.fsencode(key)).hexdigest()[:16]
 
 # Codex injected system blocks that appear under role="user"
 CODEX_SYSTEM_PREFIXES = (
@@ -183,7 +253,24 @@ def jsonl_lines(path):
 # ---------------------------------------------------------------------------
 
 def antigravity_roots():
-    return [HOME / ".gemini" / store for store in ("antigravity", "antigravity-cli")]
+    return store_dirs(".gemini/antigravity", ".gemini/antigravity-cli",
+                      appdata_paths=("Antigravity", "Antigravity-CLI"))
+
+
+def antigravity_workspace(value):
+    match = re.search(r"""file://[^\s"'\],]+""", str(value or ""))
+    if not match:
+        return ""
+    try:
+        uri = urlsplit(match[0])
+    except ValueError:
+        return ""
+    path = unquote(uri.path)
+    if uri.netloc and uri.netloc.lower() != "localhost":
+        return f"//{unquote(uri.netloc)}{path}".replace("\\", "/")
+    if path.startswith("/") and WINDOWS_DRIVE.match(path[1:]):
+        return path[1:].replace("\\", "/")
+    return path
 
 
 def antigravity_catalog(path):
@@ -197,22 +284,21 @@ def antigravity_catalog(path):
     for cid, title, ws_raw, status, parent_id, modified in rows:
         if not cid:
             continue
-        workspace = re.search(r"file://([^\s\"'\],]+)", str(ws_raw or ""))
         try:
             mtime = dt.datetime.fromisoformat(str(modified).replace("Z", "+00:00")).timestamp()
         except (ValueError, OSError, OverflowError):
             mtime = 0
         yield SessionMeta(
             f"antigravity:{cid[:8]}", "antigravity", cid, path, mtime,
-            cwd=workspace[1] if workspace else "", title=title or "",
+            cwd=antigravity_workspace(ws_raw), title=title or "",
             status=(status or "").replace("CASCADE_RUN_STATUS_", ""), metadata_only=True,
             is_subagent=bool(parent_id),
         )
 
 
 def discover_antigravity(on_error=None, *, on_discovery_error=None, include_subagents=False,
-                         batch_indexed_text=False) -> list[SessionMeta]:
-    roots = antigravity_roots()
+                         batch_indexed_text=False, roots=None) -> list[SessionMeta]:
+    roots = antigravity_roots() if roots is None else roots
     catalogs = [path for root in roots if (path := root / "conversation_summaries.db").is_file()]
     sessions: dict[str, SessionMeta] = {}
     for path in catalogs:
@@ -427,7 +513,10 @@ def open_codex_log(path, *, header_only=False, binary=False):
                 yield stream
         return
     # Keep the command fallback when the shared library is unavailable.
-    with subprocess.Popen(["zstd", "-qdc", "--", str(path)], stdout=subprocess.PIPE,
+    command = zstd_command()
+    if command is None:
+        raise OSError("Zstandard decoder unavailable")
+    with subprocess.Popen([command, "-qdc", "--", str(path)], stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as process:
         with (process.stdout if binary else io.TextIOWrapper(process.stdout, **encoding)) as stream:
             yield stream
@@ -435,12 +524,18 @@ def open_codex_log(path, *, header_only=False, binary=False):
             raise OSError("Invalid Zstandard history")
 
 
-def codex_roots():
-    return [HOME / ".codex" / store for store in ("sessions", "archived_sessions")]
+def codex_bases():
+    override = configured_directory("CODEX_HOME")
+    return [override] if override is not None else store_dirs(".codex", appdata_paths=("Codex",))
 
 
-def codex_state_db() -> pathlib.Path | None:
-    base = HOME / ".codex"
+def codex_roots(bases=None):
+    bases = codex_bases() if bases is None else bases
+    return [base / name for base in bases for name in ("sessions", "archived_sessions")]
+
+
+def codex_state_db(base=None) -> pathlib.Path | None:
+    base = codex_bases()[0] if base is None else base
     state_files = sorted((p for p in base.glob("state_*.sqlite") if p.stem[6:].isdigit()),
                          key=lambda p: int(p.stem[6:]), reverse=True)
     return next(iter(state_files), None)
@@ -491,16 +586,20 @@ def codex_catalog_session(row, on_error=None):
     return SessionMeta(uid=f"codex:{row['raw_id'][-8:]}", agent="codex", **row)
 
 
-def discover_codex(on_error=None, *, include_subagents=False) -> list[SessionMeta]:
+def discover_codex(on_error=None, *, include_subagents=False, bases=None) -> list[SessionMeta]:
+    bases = codex_bases() if bases is None else bases
     out: list[SessionMeta] = []
-    file_ids = set()
-    files = (path for root in codex_roots() for path in root.rglob("*.jsonl*")
+    file_ids_by_base = {base: set() for base in bases}
+    rollout_ids_by_path = {}
+    rollouts_by_path: dict[pathlib.Path, SessionMeta] = {}
+    files = ((base, root.name, path) for base in file_ids_by_base for root in codex_roots([base])
+             for path in root.rglob("*.jsonl*")
              if path.name.endswith((".jsonl", ".jsonl.zst")))
     has_zstd = None
-    for f in files:
+    for base, location, f in files:
         if f.suffix == ".zst":
             if has_zstd is None:
-                has_zstd = zstd is not None or zstd_library() is not None or shutil.which("zstd") is not None
+                has_zstd = zstd is not None or zstd_library() is not None or zstd_command() is not None
             if not has_zstd:
                 continue
         # Fast header peek (first 25 lines) for session_meta & subagent check
@@ -508,6 +607,10 @@ def discover_codex(on_error=None, *, include_subagents=False) -> list[SessionMet
         cwd = ""
         is_subagent = False
         try:
+            resolved = f.resolve()
+            if resolved in rollout_ids_by_path:
+                file_ids_by_base[base].add(rollout_ids_by_path[resolved])
+                continue
             st = f.stat()
             with open_codex_log(f, header_only=True) as fh:
                 for _ in range(25):
@@ -523,42 +626,57 @@ def discover_codex(on_error=None, *, include_subagents=False) -> list[SessionMet
                         if isinstance(src, dict) and "subagent" in src:
                             is_subagent = True
                         break
-        except (OSError, ValueError, TypeError, AttributeError):
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
             if on_error:
                 on_error("codex", "session metadata could not be read")
             continue
 
-        file_ids.add(sid)
+        file_ids_by_base[base].add(sid)
+        rollout_ids_by_path[resolved] = sid
         if is_subagent and not include_subagents:
             continue
 
-        out.append(
-            SessionMeta(
-                uid=f"codex:{sid[-8:]}" if len(sid) >= 8 else f"codex:{sid}",
-                agent="codex",
-                raw_id=sid,
-                path=f,
-                mtime=st.st_mtime,
-                cwd=cwd,
-                location=f.relative_to(HOME / ".codex").parts[0],
-                is_subagent=is_subagent,
-            )
+        item = SessionMeta(
+            uid=f"codex:{sid[-8:]}" if len(sid) >= 8 else f"codex:{sid}",
+            agent="codex",
+            raw_id=sid,
+            path=f,
+            mtime=st.st_mtime,
+            cwd=cwd,
+            location=location,
+            is_subagent=is_subagent,
         )
+        rollouts_by_path[resolved] = item
+        out.append(item)
     if has_zstd is False and on_error:
         on_error("codex", "compressed records require Python 3.14, libzstd, or the zstd command")
-    base = HOME / ".codex"
-    try:
-        rows = pickup_extra.discover_codex_history(
-            base / "thread_history_1.sqlite", codex_state_db(), file_ids, on_error=on_error,
-        )
-        for row in rows:
-            if include_subagents or not row["is_subagent"]:
+    catalog_entries = set()
+    for base, file_ids in file_ids_by_base.items():
+        try:
+            rows = pickup_extra.discover_codex_history(
+                base / "thread_history_1.sqlite", codex_state_db(base), file_ids, on_error=on_error,
+            )
+            for row in rows:
+                if row["is_subagent"] and not include_subagents:
+                    continue
                 meta = codex_catalog_session(row, on_error=on_error)
-                if meta is not None and (include_subagents or not meta.is_subagent):
+                if meta is None or (meta.is_subagent and not include_subagents):
+                    continue
+                resolved = meta.path.resolve()
+                if meta.location == "rollout" and resolved in rollout_ids_by_path:
+                    existing = rollouts_by_path.get(resolved)
+                    if existing is not None and existing.raw_id == meta.raw_id and existing.history_path is None and meta.history_path is not None:
+                        existing.history_path = meta.history_path
+                        existing.history_mtime = meta.history_mtime
+                    continue
+                # A SQLite database can contain several distinct sessions.
+                key = (resolved, meta.raw_id if meta.location == "sqlite" else None)
+                if key not in catalog_entries:
+                    catalog_entries.add(key)
                     out.append(meta)
-    except (OSError, sqlite3.Error, ValueError, TypeError):
-        if on_error:
-            on_error("codex", "SQLite history unavailable; falling back to rollout files")
+        except (OSError, RuntimeError, sqlite3.Error, ValueError, TypeError):
+            if on_error:
+                on_error("codex", "SQLite history unavailable; falling back to rollout files")
     return out
 
 
@@ -676,7 +794,7 @@ def discover_claude_like(agent_name: str, roots: list[pathlib.Path], *, include_
 
     out: list[SessionMeta] = []
     for f in candidates:
-        is_subagent = f.parent.name == "subagents" or f.name.startswith("agent-")
+        is_subagent = f.parent == f.parent.with_name("subagents") or f.name.startswith("agent-")
         if is_subagent and not include_subagents:
             continue
         st = f.stat()
@@ -848,20 +966,32 @@ def decode_claude_like(meta, records, *, prompts=None, contexts=None, inherited=
 # Store 5: Pi (~/.pi/agent/sessions)
 # ---------------------------------------------------------------------------
 
-def discover_pi() -> list[SessionMeta]:
-    root = HOME / ".pi" / "agent" / "sessions"
-    if not root.is_dir():
-        return []
-    files = sorted(root.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+def pi_roots():
+    sessions = configured_directory("PI_CODING_AGENT_SESSION_DIR")
+    if sessions is not None:
+        return [sessions], True
+    agent = configured_directory("PI_CODING_AGENT_DIR")
+    bases = [agent] if agent is not None else store_dirs(".pi/agent", appdata_paths=("Pi/agent",))
+    return [base / "sessions" for base in bases], False
+
+
+def discover_pi(roots=None, *, include_flat=False) -> list[SessionMeta]:
+    if roots is None:
+        roots, include_flat = pi_roots()
+    patterns = ("*.jsonl", "*/*.jsonl") if include_flat else ("*/*.jsonl",)
+    paths = (path for root in roots for pattern in patterns for path in root.glob(pattern) if path.is_file())
+    files = sorted(unique_paths(paths), key=lambda p: p.stat().st_mtime, reverse=True)
     out: list[SessionMeta] = []
     for f in files:
         st = f.stat()
         sid = f.stem.split("_")[-1]
+        cwd = ""
         try:
             with f.open(encoding="utf-8", errors="replace") as stream:
                 header = json.loads(stream.readline())
-            if isinstance(header, dict) and header.get("type") == "session" and header.get("id"):
-                sid = str(header["id"])
+            if isinstance(header, dict) and header.get("type") == "session":
+                sid = str(header.get("id") or sid)
+                cwd = str(header.get("cwd") or "")
         except (OSError, ValueError):
             pass
         out.append(
@@ -871,6 +1001,7 @@ def discover_pi() -> list[SessionMeta]:
                 raw_id=sid,
                 path=f,
                 mtime=st.st_mtime,
+                cwd=cwd,
             )
         )
     return out
@@ -945,52 +1076,89 @@ def parse_pi_turns(meta: SessionMeta) -> tuple[list[Turn], list[str]]:
 AGENTS = ("antigravity", "codex", "claude", "qoder", "pi", "kimi", "devin")
 
 
+def project_roots(env, profile, appdata):
+    override = configured_directory(env)
+    bases = [override] if override is not None else store_dirs(profile, appdata_paths=(appdata,))
+    return [base / "projects" for base in bases]
+
+
+def kimi_roots():
+    override = configured_directory("KIMI_SHARE_DIR")
+    if override is not None:
+        return [override / "sessions"]
+    bases = [path for path in sorted(HOME.glob(".kimi*")) if path.is_dir()]
+    for root in windows_appdata():
+        bases.extend(path for path in sorted(root.glob(".kimi*")) if path.is_dir())
+        bases.extend(root / name for name in ("Kimi Code", "kimi-code", "kimi"))
+    return [base / "sessions" for base in dict.fromkeys(bases)]
+
+
+def devin_databases():
+    roots = [*windows_appdata(), HOME / ".local/share"]
+    return [root / "devin/cli/sessions.db" for root in dict.fromkeys(roots)]
+
+
 def discover_all(agents=None, report=None, *, include_subagents=False, batch_indexed_text=False) -> list[SessionMeta]:
     selected = AGENTS if agents is None else agents
-    state_db = codex_state_db()
-    roots = {
-        "antigravity": [root / name for root in antigravity_roots() for name in ("brain", "conversation_summaries.db")],
-        "codex": [*codex_roots(), HOME / ".codex/thread_history_1.sqlite", *([state_db] if state_db else [])],
-        "claude": [HOME / ".claude/projects"],
-        "qoder": [HOME / ".qoder/projects", HOME / ".qoder-cn/projects", HOME / ".qoderwork/projects"],
-        "pi": [HOME / ".pi/agent/sessions"],
-        "kimi": [path / "sessions" for path in sorted(HOME.glob(".kimi*")) if path.is_dir()] if "kimi" in selected else [],
-        "devin": [HOME / ".local/share/devin/cli/sessions.db"],
-    }
+
     def diagnostic(agent, reason):
         if report:
             report.discovery_failed(agent, reason)
         else:
             print(f"Discovery failed [{agent}]: {reason}", file=sys.stderr)
-    loaders = {
-        "antigravity": lambda: discover_antigravity(
-            on_error=(lambda ag, why: report.warning(ag, why)) if report else None,
-            on_discovery_error=diagnostic,
-            include_subagents=include_subagents,
-            batch_indexed_text=batch_indexed_text,
-        ),
-        "codex": lambda: discover_codex(on_error=diagnostic, include_subagents=include_subagents),
-        "claude": lambda: discover_claude_like("claude", roots["claude"], include_subagents=include_subagents),
-        "qoder": lambda: discover_claude_like("qoder", roots["qoder"], include_subagents=include_subagents),
-        "pi": discover_pi,
-        "kimi": lambda: [row for root in roots["kimi"]
-                         for row in pickup_extra.discover_kimi(root, on_error=diagnostic,
-                                                               include_subagents=include_subagents)],
-        "devin": lambda: pickup_extra.discover_devin(roots["devin"][0], on_error=diagnostic),
-    }
+
+    def load(agent):
+        def source_paths(paths):
+            if report:
+                report.source(agent, any(path.exists() for path in paths))
+            return paths
+
+        if agent == "antigravity":
+            roots = antigravity_roots()
+            source_paths(root / name for root in roots for name in ("brain", "conversation_summaries.db"))
+            return discover_antigravity(on_error=report.warning if report else None,
+                                        on_discovery_error=diagnostic, include_subagents=include_subagents,
+                                        batch_indexed_text=batch_indexed_text, roots=roots)
+        if agent == "codex":
+            bases = codex_bases()
+            if report:
+                state_dbs = [path for base in bases if (path := codex_state_db(base)) is not None]
+                source_paths([*codex_roots(bases), *(base / "thread_history_1.sqlite" for base in bases), *state_dbs])
+            return discover_codex(on_error=diagnostic, include_subagents=include_subagents, bases=bases)
+        if agent == "claude":
+            projects = source_paths(list(unique_paths(
+                root for root in project_roots("CLAUDE_CONFIG_DIR", ".claude", "Claude") if root.is_dir()
+            )))
+            return discover_claude_like(agent, projects, include_subagents=include_subagents)
+        if agent == "qoder":
+            roots = [*project_roots("QODER_CONFIG_DIR", ".qoder", "Qoder"),
+                     *project_roots("QODERCN_CONFIG_DIR", ".qoder-cn", "Qoder-CN"),
+                     *(base / "projects" for base in store_dirs(".qoderwork", appdata_paths=("QoderWork",)))]
+            projects = source_paths(list(unique_paths(root for root in roots if root.is_dir())))
+            return discover_claude_like(agent, projects, include_subagents=include_subagents)
+        if agent == "pi":
+            roots, include_flat = pi_roots()
+            return discover_pi(source_paths(roots), include_flat=include_flat)
+        if agent == "kimi":
+            return [row for root in source_paths(kimi_roots())
+                    for row in pickup_extra.discover_kimi(root, on_error=diagnostic, include_subagents=include_subagents)]
+        if agent == "devin":
+            return [row for db in source_paths(devin_databases())
+                    for row in pickup_extra.discover_devin(db, on_error=diagnostic)]
+        raise KeyError(agent)
+
     items = []
     for agent in selected:
         if report:
-            report.source(agent, any(path.exists() for path in roots[agent]))
             print(f"Discovering {agent} stores...", file=report.stream, flush=True)
         try:
-            found = loaders[agent]()
+            found = load(agent)
             if agent in ("kimi", "devin"):
                 found = [SessionMeta(uid=f"{agent}:{data['raw_id']}", agent=agent,
                          raw_id=data["raw_id"], path=pathlib.Path(data["path"]),
                          mtime=data["mtime"], cwd=data["cwd"], title=data["title"],
                          is_subagent=data.get("is_subagent", False)) for data in found]
-        except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError):
+        except (OSError, RuntimeError, sqlite3.Error, ValueError, TypeError, AttributeError):
             diagnostic(agent, "source discovery failed; this source may be incomplete")
             found = []
         if report:
@@ -1008,11 +1176,7 @@ def discover_all(agents=None, report=None, *, include_subagents=False, batch_ind
         counts[item.uid] = counts.get(item.uid, 0) + 1
     for item in items:
         if counts[item.uid] > 1:
-            path = item.path
-            if path.is_relative_to(HOME):
-                path = path.relative_to(HOME)
-            record_key = hashlib.sha256(os.fsencode(path)).hexdigest()[:16]
-            item.uid = f"{item.uid}@{record_key}"
+            item.uid = f"{item.uid}@{record_key(item.path)}"
             item.record_variant = True
     items.sort(key=lambda m: m.mtime, reverse=True)
     return items
@@ -1170,7 +1334,7 @@ def find_matching_sessions(all_metas: list[SessionMeta], query: str | None, limi
     for meta in all_metas:
         max_mtime = max(meta.mtime, meta.history_mtime) if meta.history_mtime is not None else meta.mtime
         if (is_excluded(meta, excluded) or (since is not None and max_mtime < since)
-                or (project and meta.cwd and project not in meta.cwd.lower())):
+                or (project and meta.cwd and not workspace_matches(meta.cwd, project))):
             if report:
                 report.excluded(meta.agent)
             continue
@@ -1203,7 +1367,7 @@ def find_matching_sessions(all_metas: list[SessionMeta], query: str | None, limi
                 continue
         if since is not None and meta.mtime < since:
             continue
-        if project and project not in meta.cwd.lower():
+        if project and not workspace_matches(meta.cwd, project):
             continue
         if model and not any(model in name.lower() for name in meta.models):
             continue
@@ -1231,7 +1395,7 @@ QUESTION_REPLY = "<send_user_message_question_reply>"
 def search_fields(meta, turns, notes, keyword):
     yield 6, None, "title", meta.title
     if meta.cwd:
-        yield 5, None, "workspace name", pathlib.Path(meta.cwd).name
+        yield 5, None, "workspace name", workspace_path(meta.cwd).name
     yield 2, None, "workspace", meta.cwd
     yield 2, None, "identity", f"{meta.uid} {meta.raw_id} {meta.agent}"
     for turn in turns:
@@ -1363,7 +1527,7 @@ def rank_reposted_matches(results, keyword):
 def render_candidates_table(items: list[tuple[SessionMeta, list[Turn], list[str]]], query: str | None) -> str:
     lines = ["## Recent / Matching Sessions (Global across all agents)"]
     for idx, (m, turns, _) in enumerate(items, 1):
-        label = m.title or (pathlib.Path(m.cwd).name if m.cwd else "(no-cwd)")
+        label = m.title or (workspace_path(m.cwd).name if m.cwd else "(no-cwd)")
         latest = next((turn for turn in reversed(turns) if not turn.off_branch), None)
         last_u = one_line(latest.user_text, 70) if latest else ""
         last_prompt = f"   last prompt: {last_u}\n" if last_u else ""
@@ -1383,7 +1547,8 @@ def render_candidates_table(items: list[tuple[SessionMeta, list[Turn], list[str]
                 selector = ["--grep=" + query] if query.startswith("-") else ["--grep", query]
             if m.match_off_branch and not tool_hit:
                 selector.append("--all-branches")
-            command = shlex.join(["pickup", "read", m.uid, *selector])
+            prefix = script_command() if IS_WINDOWS else ["pickup"]
+            command = pickup_paging.format_command([*prefix, "read", m.uid, *selector])
             open_match = f"\n   open match: {command}"
         updated = fmt_ts(m.mtime) if m.mtime else "unknown date"
         lines.append(
@@ -1457,16 +1622,15 @@ def render_session_overview(meta: SessionMeta, turns: list[Turn], notes: list[st
         out.append(f"- [Turn {t.index}] ({t.timestamp}){off_branch}{err_tag}: {one_line(t.user_text, 160)}")
 
 
-    prefix = shlex.join([sys.executable, str(pathlib.Path(__file__).resolve())])
-    uid = shlex.quote(meta.uid)
-    branch_flag = " --all-branches" if all_branches else ""
+    prefix = [*script_command(), "read", meta.uid]
+    branch_flags = ["--all-branches"] if all_branches else []
     first, last = (turns[0].index, turns[min(14, len(turns) - 1)].index) if turns else (1, 1)
     sample = f"{first}-{last}" if first < last else str(first)
     out.append(
         f"\n---\nNeed earlier or full dialogue? Run:\n"
-        f"- Full read-through: `{prefix} read {uid} --all{branch_flag}`\n"
-        f"- Specific turns:    `{prefix} read {uid} --turns {sample}{branch_flag}`\n"
-        f"- Search in session: `{prefix} read {uid} --grep \"<keyword>\"`"
+        f"- Full read-through: `{pickup_paging.format_command([*prefix, '--all', *branch_flags])}`\n"
+        f"- Specific turns:    `{pickup_paging.format_command([*prefix, '--turns', sample, *branch_flags])}`\n"
+        f"- Search in session: `{pickup_paging.format_command([*prefix, '--grep', '<keyword>'])}`"
     )
     return "\n".join(out)
 
@@ -1620,6 +1784,22 @@ def load_decoded(meta, *, all_branches=False, allow_empty=False):
     return turns, notes
 
 
+def script_command():
+    return [sys.executable, str(pathlib.Path(__file__).resolve())]
+
+
+def validate_windows_destination(path):
+    parts = path.parts[1:] if path.anchor else path.parts
+    for part in parts:
+        if part == "..":
+            continue
+        device = part.partition(".")[0].rstrip().upper()
+        if (part.endswith((" ", "."))
+                or re.search(r'[<>:"|?*\x00-\x1f]', part)
+                or re.fullmatch(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]", device)):
+            raise ValueError(f"Invalid Windows output path component: {part!r}")
+
+
 def export_session(meta, destination, output_format, with_tools, turn_ranges, *, all_branches=False):
     if meta.metadata_only:
         raise ValueError("Only session metadata is available; the local transcript is missing")
@@ -1644,8 +1824,7 @@ def export_session(meta, destination, output_format, with_tools, turn_ranges, *,
         if meta.parse_warnings:
             heading += "\n> Source decoding is partial."
 
-    # Publish only after the file is fully written. link() also protects an
-    # existing destination if two exports race or it is a dangling symlink.
+    # Publish the finished file without replacing a destination that already exists.
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".pickup-", delete=False) as stream:
@@ -1661,7 +1840,10 @@ def export_session(meta, destination, output_format, with_tools, turn_ranges, *,
                     after = os.fstat(original.fileno())
                     if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
                         raise ValueError("Source changed during export; retry when the session is stable")
-        os.link(temporary, destination)
+        if IS_WINDOWS:
+            os.rename(temporary, destination)
+        else:
+            os.link(temporary, destination)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -1679,8 +1861,10 @@ def export_cli(argv):
     args = parser.parse_args(argv)
     if args.format == "raw" and (args.with_tools or args.turns or args.all_branches):
         parser.error("--with-tools, --turns, and --all-branches apply only to Markdown")
-    destination = args.output.expanduser()
     try:
+        destination = expand_home(args.output)
+        if IS_WINDOWS:
+            validate_windows_destination(destination)
         if os.path.lexists(destination):
             raise ValueError("Output already exists; choose a new file")
         meta = load_selected_meta(args.session_id)
@@ -1692,6 +1876,9 @@ def export_cli(argv):
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     argv = sys.argv[1:]
     if argv and argv[0] == "export":
         return export_cli(argv[1:])
@@ -1758,7 +1945,7 @@ def main() -> int:
                             load_decoded(meta, all_branches=all_branches or bool(options.get("grep")),
                                          allow_empty=bool(state and options.get("turns"))))
             selection = meta.uid if meta.record_variant else f"{meta.agent}:{meta.raw_id}"
-            prefix = [sys.executable, str(pathlib.Path(__file__).resolve())]
+            prefix = script_command()
             if operation == "show":
                 content = render_session_overview(meta, turns, notes, tail_count=options["tail"],
                                                   all_branches=all_branches)
@@ -1784,7 +1971,7 @@ def main() -> int:
         except ValueError as error:
             parser.error(str(error))
         if hasattr(sys.stdout, "buffer"):
-            sys.stdout.buffer.write((page + "\n").encode("utf-8"))
+            sys.stdout.buffer.write((page + "\n").encode("utf-8", errors="replace"))
         else:
             print(page)
         return 0
@@ -1834,7 +2021,8 @@ def main() -> int:
         print("\nLookup checked the requested identifier. Unrelated session content was skipped.")
     else:
         print(f"\nScan coverage: {status}. Use the role and excerpt to identify the original session.")
-    print("Open a candidate with: pickup show <uid>")
+    print("Open a candidate with: " + (
+        pickup_paging.format_command([*script_command(), "show", "<uid>"]) if IS_WINDOWS else "pickup show <uid>"))
     return 0
 
 

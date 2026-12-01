@@ -1,4 +1,5 @@
 """Exercise the public CLI in isolated homes; never read personal histories."""
+import base64
 from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import datetime
 import io
@@ -25,7 +26,18 @@ class CliTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.home = Path(self.temp.name)
-        self.env = {**os.environ, 'HOME': str(self.home), 'PYTHONDONTWRITEBYTECODE': '1'}
+        self.env = dict(os.environ)
+        for key in ('CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'QODER_CONFIG_DIR', 'QODERCN_CONFIG_DIR',
+                    'QODERWORK_CONFIG_DIR', 'PI_CODING_AGENT_DIR', 'PI_CODING_AGENT_SESSION_DIR',
+                    'KIMI_SHARE_DIR'):
+            self.env.pop(key, None)
+        self.env.update(HOME=str(self.home), USERPROFILE=str(self.home),
+                        LOCALAPPDATA=str(self.home / 'AppData' / 'Local'),
+                        APPDATA=str(self.home / 'AppData' / 'Roaming'), PYTHONDONTWRITEBYTECODE='1')
+        for fixture in (patch.dict(os.environ, self.env, clear=True), patch.object(pickup, 'HOME', self.home)):
+            fixture.start()
+            self.addCleanup(fixture.stop)
+        self.script = SCRIPTS / 'pickup.py'
         self.sid = 'fixture-session-id'
         self.path = self.home / '.codex/sessions/fixture.jsonl'
         self.path.parent.mkdir(parents=True)
@@ -38,14 +50,27 @@ class CliTests(unittest.TestCase):
         path = path or self.path
         path.parent.mkdir(parents=True, exist_ok=True)
         rows = [{'type': 'session_meta', 'payload': {'id': sid or self.sid, 'cwd': cwd}}] + rows
-        path.write_text('\n'.join(json.dumps(row, ensure_ascii=True) for row in rows))
+        path.write_text('\n'.join(json.dumps(row, ensure_ascii=True) for row in rows), encoding='utf-8')
 
     def run_cli(self, *args):
-        return self.run_command([sys.executable, '-B', str(SCRIPTS / 'pickup.py'), *args])
+        return self.run_command([sys.executable, '-B', str(self.script), *args])
 
     def run_command(self, command):
         return subprocess.run(command, env=self.env,
-                              text=True, capture_output=True, timeout=15)
+                              encoding='utf-8', capture_output=True, timeout=15)
+
+    def run_printed_command(self, command):
+        if os.name != 'nt':
+            argv = shlex.split(command)
+            return self.run_cli(*argv[1:]) if argv[0] == 'pickup' else self.run_command(argv)
+        code = ('[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n'
+                + command + '\nexit $LASTEXITCODE')
+        encoded = base64.b64encode(code.encode('utf-16-le')).decode('ascii')
+        return self.run_command(['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded])
+
+    def printed_command(self, *args, match=False):
+        prefix = ['pickup'] if match and os.name != 'nt' else [sys.executable, str(self.script.resolve())]
+        return pickup.pickup_paging.format_command([*prefix, *args])
 
     def cursor(self, stdout):
         match = re.search(r'--cursor ([A-Za-z0-9_-]+)', stdout)
@@ -85,7 +110,7 @@ class CliTests(unittest.TestCase):
         conflict = self.run_cli('show', self.sid, '--cursor', token, '--tail', '2')
         self.assertNotEqual(conflict.returncode, 0)
         self.assertEqual(conflict.stdout, '')
-        with self.path.open('a') as stream:
+        with self.path.open('a', encoding='utf-8') as stream:
             stream.write('\n' + json.dumps(self.message('user', 'appended later')))
         changed = self.run_cli('show', self.sid, '--cursor', token)
         self.assertNotEqual(changed.returncode, 0)
@@ -93,17 +118,21 @@ class CliTests(unittest.TestCase):
         self.assertIn('Session changed', changed.stderr)
 
     def test_restart_command_restores_the_read_view(self):
+        copied = self.home / "O'Brien's ‘skill’ & ‚tools‛"
+        shutil.copytree(SCRIPTS, copied)
+        self.script = copied / 'pickup.py'
         self.write([self.message('user', 'request'), self.message('assistant', '很长\n' * 5000)])
         first = self.run_cli('read', self.sid, '--turns', '1', '--with-tools', '--max-bytes', '1500')
         self.assertEqual(first.returncode, 0, first.stderr)
-        next_command = shlex.split(first.stdout.splitlines()[-1].removeprefix('Next: '))
+        next_command = first.stdout.splitlines()[-1].removeprefix('Next: ')
         self.write([self.message('user', 'request'), self.message('assistant', '较长\n' * 5000)])
-        stale = self.run_command(next_command)
+        stale = self.run_printed_command(next_command)
         self.assertEqual(stale.returncode, 2)
         self.assertEqual(stale.stdout, '')
-        restart = shlex.split(re.search(r'^Restart with: (.+)$', stale.stderr, re.MULTILINE)[1])
-        self.assertEqual(restart[2:], ['read', 'codex:' + self.sid, '--turns', '1', '--with-tools', '--max-bytes', '1500'])
-        retried = self.run_command(restart)
+        restart = re.search(r'^Restart with: (.+)$', stale.stderr, re.MULTILINE)[1]
+        self.assertEqual(restart, self.printed_command('read', 'codex:' + self.sid,
+                                                        '--turns', '1', '--with-tools', '--max-bytes', '1500'))
+        retried = self.run_printed_command(restart)
         self.assertEqual(retried.returncode, 0, retried.stderr)
         self.assertIn('较长', retried.stdout)
         self.assertLessEqual(len(retried.stdout.encode('utf-8')), 1500)
@@ -122,11 +151,28 @@ class CliTests(unittest.TestCase):
         self.assertEqual(stale.stdout, '')
         self.assertIn('Session changed', stale.stderr)
         self.assertIn('No turns in requested range (2)', stale.stderr)
-        restart = shlex.split(re.search(r'^Restart with: (.+)$', stale.stderr, re.MULTILINE)[1])
-        self.assertEqual(restart[2:], ['read', 'codex:' + self.sid, '--with-tools', '--max-bytes', '1400'])
-        retried = self.run_command(restart)
+        restart = re.search(r'^Restart with: (.+)$', stale.stderr, re.MULTILINE)[1]
+        self.assertEqual(restart, self.printed_command('read', 'codex:' + self.sid,
+                                                        '--with-tools', '--max-bytes', '1400'))
+        retried = self.run_printed_command(restart)
         self.assertEqual(retried.returncode, 0, retried.stderr)
         self.assertIn('remaining prompt', retried.stdout)
+
+    def test_restart_command_preserves_literal_grep_quotes(self):
+        needle = 'look "twice" ‘here’ and ‚there‛ & $env:PATH'
+        rows = [self.message('user', f'{i}: {needle}') for i in range(45)]
+        self.write(rows)
+        first = self.run_cli('read', self.sid, '--grep', needle, '--max-bytes', '2000')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        token = self.cursor(first.stdout)
+        self.assertIsNotNone(token)
+        self.write([self.message('user', f'updated: {needle}'), *rows])
+        stale = self.run_cli('read', self.sid, '--cursor', token, '--max-bytes', '2000')
+        self.assertEqual(stale.returncode, 2, stale.stderr)
+        restart = re.search(r'^Restart with: (.+)$', stale.stderr, re.MULTILINE)[1]
+        retried = self.run_printed_command(restart)
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertIn(f'updated: {needle}', retried.stdout)
 
     def test_nonpositive_view_flags_are_argument_errors(self):
         for operation, flag, value in [('show', '--tail', '0'), ('show', '--tail', '-2'),
@@ -138,12 +184,98 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(result.stdout, '')
                 self.assertIn(flag, result.stderr)
 
-    def test_paged_stdout_uses_utf8_even_with_a_different_locale_encoding(self):
+    def test_cli_uses_utf8_even_with_a_different_locale_encoding(self):
         self.write([self.message('user', '本地会话')])
         self.env['PYTHONIOENCODING'] = 'latin-1'
-        result = self.run_cli('read', self.sid)
+        for args in (('read', self.sid), ('本地会话',), ()):
+            result = self.run_cli(*args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('本地会话', result.stdout)
+        missing = self.run_cli('--limit', '不存在')
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn('不存在', missing.stderr)
+
+    def test_windows_workspace_filter_accepts_both_path_separators(self):
+        self.write([self.message('user', 'needle')], cwd=r'C:\Users\Foo\Work Space')
+        for project in (r'c:\users\fOO\work space', 'C:/Users/Foo/Work Space'):
+            with self.subTest(project=project):
+                result = self.run_cli('--project', project, 'needle')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('| Work Space |', result.stdout)
+        missing = self.run_cli('--project', 'd:/users/foo', 'needle')
+        self.assertEqual(missing.returncode, 1, missing.stdout)
+
+    def test_configured_codex_claude_and_pi_stores(self):
+        self.env.update(CODEX_HOME='~/custom codex', CLAUDE_CONFIG_DIR=str(self.home / 'custom claude'),
+                        PI_CODING_AGENT_DIR=str(self.home / 'custom pi'))
+        self.write([self.message('user', 'needle')], path=self.home / 'custom codex/sessions/override.jsonl', sid='codex-override')
+        claude = self.home / 'custom claude/projects/project/claude-override.jsonl'
+        claude.parent.mkdir(parents=True)
+        claude.write_text(json.dumps({'type': 'user', 'message': {'content': 'needle'}}), encoding='utf-8')
+        self.write_pi(self.home / 'custom pi/sessions/project/pi-override.jsonl', 'pi-override', 'needle')
+        self.write([self.message('user', 'needle ignored from default store')], sid='default')
+        result = self.run_cli('needle')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('本地会话', result.stdout)
+        self.assertIn('codex:override', result.stdout)
+        self.assertIn('claude:claude-o', result.stdout)
+        self.assertIn('pi:pi-override', result.stdout)
+        self.assertNotIn('codex:default', result.stdout)
+
+    def write_pi(self, path, sid, prompt='Pi fixture prompt'):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows = [{'type': 'session', 'id': sid},
+                {'type': 'message', 'id': 'prompt', 'parentId': None,
+                 'message': {'role': 'user', 'content': [{'type': 'text', 'text': prompt}]}}]
+        path.write_text('\n'.join(map(json.dumps, rows)), encoding='utf-8')
+
+    def test_pi_session_directory_finds_flat_and_nested_transcripts(self):
+        root = self.home / 'explicit pi sessions'
+        self.env['PI_CODING_AGENT_SESSION_DIR'] = str(root)
+        self.write_pi(root / 'custom.jsonl', 'pi-flat')
+        self.write_pi(root / 'project' / 'custom.jsonl', 'pi-nested')
+        if os.name != 'nt':
+            (root / 'nested-alias.jsonl').symlink_to(root / 'project' / 'custom.jsonl')
+        self.write_pi(self.home / '.pi/agent/sessions/project/default.jsonl', 'pi-default')
+        result = self.run_cli('--agent', 'pi', 'Pi fixture prompt')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual(re.findall(r'^\d+\. `pi:([^`]+)`', result.stdout, re.MULTILINE), ['pi-flat', 'pi-nested'])
+
+    def test_aliased_qoder_project_roots_list_each_session_once(self):
+        self.write_qoder_graph('shared', [self.qoder_row('user', 'prompt', None, 'Qoder fixture prompt')])
+        config = self.home / '.qoder'
+        (config / 'alias').mkdir()
+        for segment in ('alias', 'missing'):
+            with self.subTest(segment=segment):
+                self.env.update(QODER_CONFIG_DIR=str(config / segment / '..'), QODERCN_CONFIG_DIR=str(config))
+                result = self.run_cli('--agent', 'qoder', 'Qoder fixture prompt')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                entries = re.findall(r'^\d+\. `(qoder:[^`]+)`', result.stdout, re.MULTILINE)
+                self.assertEqual(entries, ['qoder:shared'])
+
+    def test_invalid_store_override_only_affects_its_agent(self):
+        self.write([self.message('user', 'needle')])
+        self.env['CLAUDE_CONFIG_DIR'] = '~pickup_nonexistent_home_78e29f/store'
+        selected = self.run_cli('--agent', 'codex', 'needle')
+        self.assertEqual(selected.returncode, 0, selected.stderr)
+        self.assertIn('coverage: complete', selected.stdout)
+        self.assertNotIn('claude', selected.stderr)
+
+        all_agents = self.run_cli('needle')
+        self.assertEqual(all_agents.returncode, 0, all_agents.stderr)
+        self.assertIn('needle', all_agents.stdout)
+        self.assertIn('coverage: partial', all_agents.stdout)
+        self.assertIn('Discovery failed [claude]', all_agents.stderr)
+        self.assertNotIn('Traceback', all_agents.stderr)
+
+    def test_in_process_discovery_uses_isolated_stores(self):
+        for name in ('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA'):
+            with self.subTest(name=name):
+                self.assertEqual(os.environ.get(name), self.env[name])
+        self.write([self.message('user', 'Codex fixture prompt')])
+        self.write_pi(self.home / '.pi/agent/sessions/project/fixture.jsonl', 'pi-fixture')
+        self.write_pi(self.home / '.pi/agent/sessions/flat.jsonl', 'pi-flat-default')
+        self.assertEqual([meta.raw_id for meta in pickup.discover_codex()], [self.sid])
+        self.assertEqual([meta.raw_id for meta in pickup.discover_pi()], ['pi-fixture'])
 
     def test_overview_and_many_grep_hits_are_bounded(self):
         self.write([self.message(role, text) for _ in range(150)
@@ -161,7 +293,7 @@ class CliTests(unittest.TestCase):
         token = self.cursor(first.stdout)
         self.assertIsNotNone(token)
         other = self.path.with_name('collision.jsonl')
-        other.write_text(self.path.read_text().replace(self.sid, 'another-session-id'))
+        other.write_text(self.path.read_text(encoding='utf-8').replace(self.sid, 'another-session-id'), encoding='utf-8')
         result = self.run_cli('read', self.sid, '--cursor', token)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, '')
@@ -169,7 +301,7 @@ class CliTests(unittest.TestCase):
 
     def test_malformed_records_are_partial_but_healthy_matches_survive(self):
         self.write([self.message('user', 'needle')])
-        with self.path.open('a') as stream:
+        with self.path.open('a', encoding='utf-8') as stream:
             stream.write('\n{invalid json\n[]')
         found = self.run_cli('--agent', 'codex', 'needle')
         self.assertEqual(found.returncode, 0, found.stderr)
@@ -184,7 +316,7 @@ class CliTests(unittest.TestCase):
 
     def test_raw_prefilter_skip_qualifies_json_coverage(self):
         self.write([self.message('user', 'needle')])
-        with self.path.open('a') as stream:
+        with self.path.open('a', encoding='utf-8') as stream:
             stream.write('\n{"type":}\n')
         missing = self.run_cli('--agent', 'codex', 'strawberry')
         self.assertEqual(missing.returncode, 1, missing.stderr)
@@ -201,7 +333,7 @@ class CliTests(unittest.TestCase):
         root = self.home / '.gemini/antigravity'
         transcript = root / 'brain/fixture/.system_generated/logs/transcript.jsonl'
         transcript.parent.mkdir(parents=True)
-        transcript.write_text(json.dumps({'type': 'USER_INPUT', 'content': 'needle'}))
+        transcript.write_text(json.dumps({'type': 'USER_INPUT', 'content': 'needle'}), encoding='utf-8')
         (root / 'conversation_summaries.db').write_bytes(b'bad database')
         result = self.run_cli('--agent', 'antigravity', 'needle')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -231,7 +363,7 @@ class CliTests(unittest.TestCase):
         self.assertIn('needle original answer', result.stdout)
         self.assertIn('coverage: complete', result.stderr)
         other = self.path.with_name('second.jsonl')
-        other.write_text(self.path.read_text().replace(self.sid, 'second-fixture-id'))
+        other.write_text(self.path.read_text(encoding='utf-8').replace(self.sid, 'second-fixture-id'), encoding='utf-8')
         recent = self.run_cli('--agent', 'codex', '--limit', '1')
         self.assertEqual(recent.returncode, 0)
         self.assertIn('coverage: partial', recent.stderr)
@@ -263,10 +395,12 @@ class CliTests(unittest.TestCase):
         self.assertIn('match: assistant, Turn 1', result.stdout)
         self.assertIn('match: pickup request, Turn 1', result.stdout)
         match = self.run_cli('read', 'codex:original', '--turns', '1')
-        self.assertIn('open match: pickup read codex:original --turns 1', result.stdout)
+        self.assertIn('open match: ' + self.printed_command('read', 'codex:original', '--turns', '1', match=True),
+                      result.stdout)
         self.assertEqual(match.returncode, 0, match.stderr)
         self.assertIn('output from ' + phrase, match.stdout)
-        self.assertIn('open match: pickup read codex:tool --grep ' + phrase, result.stdout)
+        self.assertIn('open match: ' + self.printed_command('read', 'codex:tool', '--grep', phrase, match=True),
+                      result.stdout)
         tool_match = self.run_cli('read', 'codex:tool', '--grep', phrase)
         self.assertEqual(tool_match.returncode, 0, tool_match.stderr)
         self.assertIn('Earliest output: ' + phrase, tool_match.stdout)
@@ -301,11 +435,11 @@ class CliTests(unittest.TestCase):
         antigravity_id = '98765432-9876-9876-9876-987654321abc'
         marker = 'child-only marker'
         header = {'type': 'session_meta', 'payload': {'id': codex_id, 'source': {'subagent': 'review'}}}
-        self.path.write_text('\n'.join(json.dumps(row) for row in (header, self.message('user', marker))))
+        self.path.write_text('\n'.join(json.dumps(row) for row in (header, self.message('user', marker))), encoding='utf-8')
         root = self.home / '.gemini/antigravity'
         transcript = root / 'brain' / antigravity_id / '.system_generated/logs/transcript_full.jsonl'
         transcript.parent.mkdir(parents=True)
-        transcript.write_text(json.dumps({'type': 'USER_INPUT', 'content': marker}))
+        transcript.write_text(json.dumps({'type': 'USER_INPUT', 'content': marker}), encoding='utf-8')
         with closing(sqlite3.connect(root / 'conversation_summaries.db')) as db, db:
             db.execute('CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, '
                        'workspace_uris TEXT, status TEXT, parent_conversation_id TEXT)')
@@ -479,14 +613,14 @@ class CliTests(unittest.TestCase):
         markdown = self.home / 'dialogue 中文.md'
         out = self.run_cli('export', link, '--output', str(markdown))
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn(ending, markdown.read_text())
+        self.assertIn(ending, markdown.read_text(encoding='utf-8'))
         raw = self.home / 'record.jsonl.zst'
         out = self.run_cli('export', link, '--format', 'raw', '-o', str(raw))
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(raw.read_bytes(), packed.read_bytes())
         collision = self.run_cli('export', link, '--format', 'raw', '-o', str(markdown))
         self.assertNotEqual(collision.returncode, 0)
-        self.assertIn(ending, markdown.read_text())
+        self.assertIn(ending, markdown.read_text(encoding='utf-8'))
 
     @unittest.skipUnless(pickup.zstd is not None or shutil.which('zstd'), 'Zstandard fixture encoder unavailable')
     def test_older_python_scans_multiple_zstd_files_with_the_shared_library(self):
@@ -508,7 +642,7 @@ class CliTests(unittest.TestCase):
             path.with_suffix('.jsonl.zst').write_bytes(frame(header + b'\r') + frame(dialogue))
             path.unlink()
 
-        with patch.object(pickup, 'HOME', self.home), patch.object(pickup, 'zstd', None), \
+        with patch.object(pickup, 'zstd', None), \
                 patch.object(subprocess, 'Popen', side_effect=AssertionError('spawned a zstd subprocess')):
             sessions = pickup.discover_codex()
             self.assertEqual({item.raw_id for item in sessions}, {'compressed-hit', 'compressed-miss'})
@@ -526,7 +660,7 @@ class CliTests(unittest.TestCase):
         result = self.run_cli('export', self.sid, '--turns', '5-6', '--turns', '2', '--turns', '6',
                               '--output', str(out))
         self.assertEqual(result.returncode, 0, result.stderr)
-        text = out.read_text()
+        text = out.read_text(encoding='utf-8')
         self.assertEqual(re.findall(r'^### Turn (\d+)', text, re.MULTILINE), ['2', '5', '6'])
         self.assertNotIn('question-3', text)
         bad = self.home / 'invalid.md'
@@ -545,7 +679,7 @@ class CliTests(unittest.TestCase):
         pi.mkdir(parents=True)
         (pi / 'broken.jsonl').write_text('\n'.join(json.dumps(row) for row in [
             {'type': 'session', 'id': 'broken'},
-            {'type': 'message', 'id': 'a', 'parentId': 'missing', 'message': {'role': 'user', 'content': []}}]))
+            {'type': 'message', 'id': 'a', 'parentId': 'missing', 'message': {'role': 'user', 'content': []}}]), encoding='utf-8')
         result = self.run_cli('needle')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('coverage: partial', result.stdout)
@@ -560,7 +694,7 @@ class CliTests(unittest.TestCase):
                 self.message('assistant', '一些本地会话和 "QUOTED"\npath\\name')]
         rows.extend(dict(type='response_item', payload={'type': 'function_call_output', 'output': text})
                     for text in ('violet', 'raspberry', [{'nested': 'nonprinting \u00adhello'}]))
-        self.path.write_text('\n'.join(json.dumps({'timestamp': stamp, **row}, separators=(',', ':')) for row in rows))
+        self.path.write_text('\n'.join(json.dumps({'timestamp': stamp, **row}, separators=(',', ':')) for row in rows), encoding='utf-8')
         for query, evidence in [('本地会话', 'assistant, Turn 1'), ('"quoted"\npath\\name', 'assistant, Turn 1'),
                                 ('violet raspberry', 'words matched across fields'),
                                 ('xadhello', 'tool output, Turn 1')]:
@@ -572,7 +706,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(missing.returncode, 1, missing.stderr)
         # The Unicode-escaped file defers to the decoder. A literal-only file
         # can be ruled out without parsing it.
-        self.path.write_text('\n'.join(json.dumps(row, ensure_ascii=False) for row in rows[:2]))
+        self.path.write_text('\n'.join(json.dumps(row, ensure_ascii=False) for row in rows[:2]), encoding='utf-8')
         missing = self.run_cli('--agent', 'codex', 'strawberry')
         self.assertEqual(missing.returncode, 1, missing.stderr)
         self.assertIn('prefiltered=1', missing.stderr)
@@ -642,7 +776,7 @@ class CliTests(unittest.TestCase):
         destination = self.home / 'indexed.md'
         export = self.run_cli('export', 'antigravity:' + sid, '--output', str(destination))
         self.assertEqual(export.returncode, 0, export.stderr)
-        self.assertIn('conversations_fts', destination.read_text())
+        self.assertIn('conversations_fts', destination.read_text(encoding='utf-8'))
         raw = self.run_cli('export', 'antigravity:' + sid, '--format', 'raw', '--output', str(self.home / 'raw'))
         self.assertEqual(raw.returncode, 2)
         self.assertIn('Use the Markdown export', raw.stderr)
@@ -662,7 +796,7 @@ class CliTests(unittest.TestCase):
         def transcript(store, sid, filename, text):
             path = self.home / '.gemini' / store / 'brain' / sid / '.system_generated/logs' / filename
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({'type': 'USER_INPUT', 'content': text}))
+            path.write_text(json.dumps({'type': 'USER_INPUT', 'content': text}), encoding='utf-8')
             return path
 
         transcript('antigravity-cli', 'cli-main', 'transcript.jsonl', 'short CLI marker')
@@ -693,7 +827,7 @@ class CliTests(unittest.TestCase):
         db_path.parent.rename(root)
         path = root / 'brain/cli-child/.system_generated/logs/transcript.jsonl'
         path.parent.mkdir(parents=True)
-        path.write_text(json.dumps({'type': 'USER_INPUT', 'content': 'CLI-only child marker'}))
+        path.write_text(json.dumps({'type': 'USER_INPUT', 'content': 'CLI-only child marker'}), encoding='utf-8')
         sid = 'antigravity:cli-child'
         self.assertEqual(self.run_cli('--agent', 'antigravity', 'CLI-only child marker').returncode, 1)
         self.assertIn('CLI-only child marker', self.run_cli('read', sid).stdout)
@@ -719,7 +853,7 @@ class CliTests(unittest.TestCase):
         ])
         raw = self.home / '.gemini/antigravity/brain/with-transcript/.system_generated/logs/transcript_full.jsonl'
         raw.parent.mkdir(parents=True)
-        raw.write_text(json.dumps({'type': 'USER_INPUT', 'content': 'different raw transcript'}))
+        raw.write_text(json.dumps({'type': 'USER_INPUT', 'content': 'different raw transcript'}), encoding='utf-8')
         statements = []
         open_db = pickup.pickup_extra.open_readonly_db
 
@@ -729,7 +863,7 @@ class CliTests(unittest.TestCase):
             return db
 
         output = io.StringIO()
-        with patch.object(pickup, 'HOME', self.home), patch.object(pickup.pickup_extra, 'open_readonly_db', traced_open), \
+        with patch.object(pickup.pickup_extra, 'open_readonly_db', traced_open), \
                 patch.object(sys, 'argv', ['pickup', '--agent', 'antigravity', 'needle']), \
                 redirect_stdout(output), redirect_stderr(io.StringIO()):
             self.assertEqual(pickup.main(), 0)
@@ -775,10 +909,31 @@ class CliTests(unittest.TestCase):
         destination = self.home / 'sqlite.md'
         export = self.run_cli('export', 'codex:' + sid, '--output', str(destination))
         self.assertEqual(export.returncode, 0, export.stderr)
-        self.assertIn('thread_items', destination.read_text())
+        self.assertIn('thread_items', destination.read_text(encoding='utf-8'))
         raw = self.run_cli('export', 'codex:' + sid, '--format', 'raw', '--output', str(self.home / 'raw'))
         self.assertEqual(raw.returncode, 2)
         self.assertIn('lacks raw events', raw.stderr)
+
+    def test_codex_catalog_ids_are_scoped_to_their_store(self):
+        self.write([self.message('user', 'first store')])
+        second = self.home / 'second codex store'
+        distinct = second / 'catalog-only.jsonl'
+        self.write([self.message('user', 'second store')], path=distinct)
+        third = self.home / 'third codex store'
+        third.mkdir()
+        # A second catalog can also refer to the first store's exact rollout.
+        duplicate = self.path.parent / '..' / 'sessions' / self.path.name
+        for base, rollout in ((second, distinct), (third, duplicate)):
+            with closing(sqlite3.connect(base / 'state_5.sqlite')) as db, db:
+                db.execute('CREATE TABLE threads (id, rollout_path)')
+                db.execute('INSERT INTO threads VALUES (?, ?)', (self.sid, str(rollout)))
+
+        with patch.object(pickup, 'codex_bases', return_value=[self.path.parent.parent, second, third]):
+            sessions = pickup.discover_all(['codex'])
+        self.assertCountEqual([meta.path.resolve() for meta in sessions], [self.path.resolve(), distinct.resolve()])
+        self.assertEqual(len({meta.uid for meta in sessions}), 2)
+        for meta in sessions:
+            self.assertIs(pickup.resolve_by_id(sessions, meta.uid), meta)
 
     def test_codex_catalog_loads_external_rollouts_and_falls_back_if_unreadable(self):
         state = self.home / '.codex/state_5.sqlite'
@@ -791,10 +946,10 @@ class CliTests(unittest.TestCase):
             for sid, fallback in fixtures:
                 path = self.home / (sid + '.jsonl')
                 if sid == 'external-corrupt':
-                    path.write_text('broken log')
+                    path.write_text('broken log', encoding='utf-8')
                 elif sid == 'external-body-corrupt':
                     self.write([], sid=sid, path=path)
-                    with path.open('a') as stream:
+                    with path.open('a', encoding='utf-8') as stream:
                         stream.write('\nbroken record')
                 else:
                     self.write([self.message('user', sid + ' marker')], sid=sid, path=path)
@@ -862,13 +1017,13 @@ class CliTests(unittest.TestCase):
             with self.subTest(agent=agent):
                 path = self.home / f'.{agent}/projects/project/parent/subagents/{sid}.jsonl'
                 path.parent.mkdir(parents=True)
-                path.write_text(json.dumps({'type': 'user', 'message': {'content': 'subagent unique marker'}}))
+                path.write_text(json.dumps({'type': 'user', 'message': {'content': 'subagent unique marker'}}), encoding='utf-8')
                 uid = agent + ':' + sid
                 self.assertIn('kind: subagent session', self.run_cli('show', uid).stdout)
                 self.assertIn('subagent unique marker', self.run_cli('read', uid).stdout)
                 exported = self.home / f'{agent}.md'
                 self.assertEqual(self.run_cli('export', uid, '--output', str(exported)).returncode, 0)
-                self.assertIn('subagent unique marker', exported.read_text())
+                self.assertIn('subagent unique marker', exported.read_text(encoding='utf-8'))
                 self.assertNotIn(uid, self.run_cli('--agent', agent).stdout)
                 self.assertNotIn(uid, self.run_cli('--agent', agent, 'subagent unique marker').stdout)
                 self.assertIn(uid, self.run_cli('--agent', agent, '--include-subagents').stdout)
@@ -884,8 +1039,8 @@ class CliTests(unittest.TestCase):
                 wire = session / 'agents' / agent / 'wire.jsonl'
                 wire.parent.mkdir(parents=True)
                 wire.write_text(json.dumps({'type': 'agent.message.appended',
-                                            'message': {'message': {'role': 'user', 'content': text}}}))
-            (session / 'state.json').write_text(json.dumps({'id': sid, 'cwd': '/fixture', 'title': 'Kimi fixture'}))
+                                            'message': {'message': {'role': 'user', 'content': text}}}), encoding='utf-8')
+            (session / 'state.json').write_text(json.dumps({'id': sid, 'cwd': '/fixture', 'title': 'Kimi fixture'}), encoding='utf-8')
         uid = 'kimi:parent-two/agent-0'
         default = self.run_cli('--agent', 'kimi')
         self.assertEqual(default.returncode, 0, default.stderr)
@@ -908,7 +1063,7 @@ class CliTests(unittest.TestCase):
             dest = self.home / f'child-{form}'
             exported = self.run_cli('export', uid, '--format', form, '-o', str(dest))
             self.assertEqual(exported.returncode, 0, exported.stderr)
-            self.assertIn('second unique child', dest.read_text())
+            self.assertIn('second unique child', dest.read_text(encoding='utf-8'))
             if form == 'raw':
                 wire = self.home / '.kimi-test/sessions/wd_project/session_parent-two/agents/agent-0/wire.jsonl'
                 self.assertEqual(dest.read_bytes(), wire.read_bytes())
@@ -942,7 +1097,7 @@ class CliTests(unittest.TestCase):
                 row('user', 'abandoned', 'old', 'historical followup'),
                 row('assistant', 'last', 'abandoned', 'another abandoned answer')]
         del rows[0]['parentUuid']  # Roots can omit the link.
-        path.write_text('\n'.join(json.dumps(record) for record in rows))
+        path.write_text('\n'.join(json.dumps(record) for record in rows), encoding='utf-8')
         uid = 'qoder:branch-fixture'
         for operation in ('read', 'show'):
             active = self.run_cli(operation, uid)
@@ -955,9 +1110,9 @@ class CliTests(unittest.TestCase):
         self.assertIn('[off-branch]', history.stdout)
         found = self.run_cli('historical answer')
         self.assertIn('assistant, Turn 1 (off-branch)', found.stdout)
-        command = re.search(r'open match: pickup (.+)', found.stdout)
+        command = re.search(r'open match: (.+)', found.stdout)
         self.assertIsNotNone(command, found.stdout)
-        opened = self.run_cli(*shlex.split(command[1]))
+        opened = self.run_printed_command(command[1])
         self.assertIn('historical answer', opened.stdout)
         self.assertIn('active answer', opened.stdout)
         self.assertNotIn('historical followup', opened.stdout)
@@ -966,7 +1121,7 @@ class CliTests(unittest.TestCase):
     def write_qoder_graph(self, sid, rows):
         path = self.home / '.qoder/projects/project' / (sid + '.jsonl')
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text('\n'.join(map(json.dumps, rows)))
+        path.write_text('\n'.join(map(json.dumps, rows)), encoding='utf-8')
         return 'qoder:' + sid
 
     @staticmethod
@@ -991,7 +1146,7 @@ class CliTests(unittest.TestCase):
         for args in [('show', uid), ('read', uid, '--all'), ('export', uid, '-o', str(destination))]:
             result = self.run_cli(*args)
             self.assertEqual(result.returncode, 0, result.stderr)
-            outputs.append(destination.read_text() if args[0] == 'export' else result.stdout)
+            outputs.append(destination.read_text(encoding='utf-8') if args[0] == 'export' else result.stdout)
         for output in outputs:
             self.assertIn('original prompt before compaction', output)
             self.assertIn('original answer before compaction', output)
@@ -1029,7 +1184,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(view.returncode, 0, view.stderr)
         exported = self.run_cli('export', uid, '--with-tools', '-o', str(destination))
         self.assertEqual(exported.returncode, 0, exported.stderr)
-        for output in [view.stdout, destination.read_text()]:
+        for output in [view.stdout, destination.read_text(encoding='utf-8')]:
             self.assertEqual(re.findall(r'^parallel marker \d+$', output, re.MULTILINE), outputs)
             self.assertNotIn('unrelated tool marker', output)
             self.assertNotIn('tool marker behind an abandoned reply', output)

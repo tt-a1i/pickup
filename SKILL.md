@@ -5,7 +5,9 @@ description: Find and read another local AI agent session across projects and to
 
 # Pickup
 
-Use `pickup` or the equivalent `python3 "<skill-directory>/scripts/pickup.py"`. Resolve `<skill-directory>` to the directory containing this file.
+Pickup supports macOS, Linux, and Windows with Python 3.9+ and the standard library. Use `pickup` when available. Use `python3 "<skill-directory>/scripts/pickup.py"` on macOS and Linux, or `python "<skill-directory>\scripts\pickup.py"` on Windows. Resolve `<skill-directory>` to the directory containing this file. On Windows, run printed follow-up commands in PowerShell.
+
+Windows discovery checks the user profile (`%USERPROFILE%`) and both AppData roots (`%LOCALAPPDATA%` and `%APPDATA%`), including `devin\cli\sessions.db` under either AppData root. Store overrides include `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, and `PI_CODING_AGENT_DIR`.
 
 ## Open the relevant passage
 

@@ -9,7 +9,7 @@
 *跨项目、跨工具的本地会话发现与分级阅读工具 — 无需转换格式，无需后台常驻，零第三方依赖。*
 
 <p>
-  <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.10%2B-2563EB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+"></a>
+  <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.9%2B-2563EB?style=flat-square&logo=python&logoColor=white" alt="Python 3.9+"></a>
   <img src="https://img.shields.io/badge/Dependencies-Zero%20(stdlib)-10B981?style=flat-square" alt="Zero Dependencies">
   <img src="https://img.shields.io/badge/Agents-7%20Supported-0EA5E9?style=flat-square" alt="7 Agents Supported">
   <img src="https://img.shields.io/badge/Mode-Local%20Read--Only-F59E0B?style=flat-square" alt="Local Read-Only">
@@ -49,13 +49,15 @@
 | **Kimi Code** | `~/.kimi-code/sessions/` | 读取主代理和子代理已提交的消息，跳过重复回放事件 |
 | **Devin CLI** | `~/.local/share/devin/cli/sessions.db` | 只读打开 SQLite，沿当前活跃消息分支还原 |
 
-> 适配器基于 macOS 上实际观察到的存储格式实现。同一存储结构在其他类 Unix 系统上通常同样适用，但尚未全面实测；客户端升级后存储格式可能发生变化。云端专有会话、二进制附件与子 Agent 独立历史不在完整性保证范围内。
+Windows 上，表中以 `~` 开头的目录位于 `%USERPROFILE%` 下，例如 `%USERPROFILE%\.codex` 和 `%USERPROFILE%\.gemini\antigravity`。Pickup 也会在 `%LOCALAPPDATA%` 和 `%APPDATA%` 下查找 `Codex\sessions`、`Claude\projects`、`Antigravity\brain`、`Qoder\projects`、`Pi\agent\sessions` 和 `Kimi Code\sessions` 等目录。Devin CLI 也可使用这两个应用数据目录下的 `devin\cli\sessions.db`。
+
+Pickup 支持 `CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`QODER_CONFIG_DIR`、`QODERCN_CONFIG_DIR`、`PI_CODING_AGENT_DIR`、`PI_CODING_AGENT_SESSION_DIR` 和 `KIMI_SHARE_DIR`。客户端升级可能改变存储格式，扫描覆盖范围取决于客户端在本地保留的记录和元数据。
 
 ---
 
 ## 快速安装
 
-需要 **Python 3.9+**。读取 Zstandard 压缩的 Codex 记录时，优先使用 Python 3.14+ 的标准库，其次使用系统的 `libzstd` 或 `zstd` 命令。
+支持 **macOS、Linux 和 Windows**，需要 **Python 3.9+**，无需安装 Python 套件。读取 Zstandard 压缩的 Codex 记录时，依次尝试 Python 3.14+ 的标准库、系统 `libzstd` 和 `zstd` 命令。
 
 ### 1. 克隆仓库并验证 CLI
 
@@ -65,6 +67,8 @@ cd pickup
 python3 scripts/pickup.py --help
 ```
 
+Windows 上请在仓库根目录运行 `python .\scripts\pickup.py --help`。`Next:`、`Restart with:` 和 `open match:` 后的命令可以直接贴到 PowerShell 执行。
+
 可选：在 `~/.zshrc` 或 `~/.bashrc` 中添加别名，随时随地直接敲 `pickup`：
 
 ```bash
@@ -73,7 +77,9 @@ alias pickup='python3 /absolute/path/to/pickup/scripts/pickup.py'
 
 ### 2. 作为 Agent Skill 安装（推荐）
 
-在仓库根目录，选择需要使用的客户端，运行对应命令。软链指向整个仓库，确保 `SKILL.md` 和 `scripts/` 都可用。如果目标路径已有同名文件、目录或软链，先检查并保留，确认后再处理；以下命令不会覆盖它们。
+Windows 上，可将 `SKILL.md` 和 `scripts` 目录复制到各客户端 skills 目录中的 `pickup` 文件夹，下方示例列出了这些默认目录。
+
+在 macOS 或 Linux 上，从仓库根目录运行对应命令。软链指向整个仓库，确保 `SKILL.md` 和 `scripts/` 都可用。如果目标路径已有同名文件、目录或软链，先检查并保留，确认后再处理；以下命令不会覆盖它们。
 
 ```bash
 # Codex
@@ -97,7 +103,7 @@ test ! -e ~/.gemini/config/skills/pickup && test ! -L ~/.gemini/config/skills/pi
 
 已知会话 ID 或链接时，直接用 `show` 打开。搜索结果已给出轮次时，运行 `open match` 命令，或直接用 `read <uid> --turns X-Y`。需要挑选轮次时再看概览。
 
-以下示例在仓库根目录执行；配置别名后可将 `python3 scripts/pickup.py` 简写为 `pickup`。
+以下示例在仓库根目录执行。Windows 上请用 `python .\scripts\pickup.py`。配置别名后可简写为 `pickup`。
 
 ### 第一步：查找候选（`find`）
 

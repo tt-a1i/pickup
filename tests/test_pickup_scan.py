@@ -1,3 +1,4 @@
+from contextlib import closing
 import io
 import json
 import re
@@ -6,10 +7,41 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from pickup_scan import QueryPrefilter, ScanReport
+import pickup_scan
 import pickup_extra
+
+
+class ZstdLibraryTests(unittest.TestCase):
+    def test_windows_dll_beside_executable_or_on_path(self):
+        self.addCleanup(pickup_scan.zstd_library.cache_clear)
+        with tempfile.TemporaryDirectory() as temp:
+            bin_dir = Path(temp) / 'Windows Programs'
+            bin_dir.mkdir()
+            path_dir = Path(temp) / 'Libraries'
+            path_dir.mkdir()
+            exe = bin_dir / 'zstd.exe'
+            exe.touch()
+            sibling = bin_dir / 'libzstd.dll'
+            sibling.touch()
+            on_path = path_dir / 'zstd.dll'
+            on_path.touch()
+            with patch.object(sys, 'platform', 'win32'), \
+                    patch.object(pickup_scan.os, 'get_exec_path', return_value=['.', '', str(bin_dir), str(path_dir)]), \
+                    patch.object(pickup_scan.ctypes.util, 'find_library', return_value=None), \
+                    patch.object(pickup_scan.ctypes, 'CDLL', return_value=Mock()) as load:
+                self.assertEqual(pickup_scan.zstd_command(), str(exe.resolve()))
+                pickup_scan.zstd_library.cache_clear()
+                self.assertIs(pickup_scan.zstd_library(), load.return_value)
+                load.assert_called_once_with(str(sibling.resolve()))
+                sibling.unlink()
+                load.reset_mock()
+                pickup_scan.zstd_library.cache_clear()
+                self.assertIs(pickup_scan.zstd_library(), load.return_value)
+                load.assert_called_once_with(str(on_path.resolve()))
 
 
 class QueryPrefilterTest(unittest.TestCase):
@@ -97,7 +129,7 @@ class ScanReportTest(unittest.TestCase):
                 return {'type': 'agent.message.appended', 'message': {'message': {
                     'role': role, 'content': [{'type': 'text', 'text': text}]}}}
             wire.write_text('\n'.join([json.dumps(message('user', 'hello')), 'invalid', '',
-                                       json.dumps({'type': 'unknown'}), json.dumps(message('assistant', 'reply'))]))
+                                       json.dumps({'type': 'unknown'}), json.dumps(message('assistant', 'reply'))]), encoding='utf-8')
             errors = []
             turns = pickup_extra.parse_kimi(session, lambda *x: errors.append(x))
             self.assertEqual(turns[0]['assistant_texts'], ['reply'])
@@ -106,7 +138,7 @@ class ScanReportTest(unittest.TestCase):
     def test_devin_reports_corruption_and_broken_chain(self):
         with tempfile.TemporaryDirectory() as temp:
             db = Path(temp) / 'sessions.db'
-            with sqlite3.connect(db) as conn:
+            with closing(sqlite3.connect(db)) as conn, conn:
                 conn.executescript('CREATE TABLE sessions (id TEXT, main_chain_id INTEGER); CREATE TABLE message_nodes (session_id TEXT, node_id INTEGER, parent_node_id INTEGER, chat_message TEXT, created_at INTEGER);')
                 conn.execute('INSERT INTO sessions VALUES (?, ?)', ('s', 3))
                 rows = [(1, 99, {'role': 'user', 'content': 'hello', 'metadata': {'is_user_input': True}}),
@@ -117,7 +149,7 @@ class ScanReportTest(unittest.TestCase):
             turns = pickup_extra.parse_devin(str(db) + '#s', lambda *x: errors.append(x))
             self.assertEqual(turns[0]['assistant_texts'], ['reply'])
             self.assertEqual({reason for _, reason in errors}, {'Malformed message record', 'Active message chain is missing or cyclic'})
-            with sqlite3.connect(db) as conn:
+            with closing(sqlite3.connect(db)) as conn, conn:
                 conn.execute('UPDATE message_nodes SET parent_node_id=3 WHERE node_id=1')
             errors.clear()
             pickup_extra.parse_devin(str(db) + '#s', lambda *x: errors.append(x))
@@ -128,9 +160,9 @@ class ScanReportTest(unittest.TestCase):
             root = Path(temp)
             session = root / 'wd_a' / 'session_a'
             session.mkdir(parents=True)
-            (session / 'state.json').write_text('private-invalid-json')
+            (session / 'state.json').write_text('private-invalid-json', encoding='utf-8')
             db = root / 'sessions.db'
-            db.write_text('private-invalid-database')
+            db.write_text('private-invalid-database', encoding='utf-8')
             errors = []
             self.assertEqual(pickup_extra.discover_kimi(root, lambda *x: errors.append(x)), [])
             self.assertEqual(pickup_extra.discover_devin(db, lambda *x: errors.append(x)), [])

@@ -10,15 +10,36 @@ from __future__ import annotations
 import base64
 import json
 import math
+import os
 import re
 import shlex
+import subprocess
 from typing import Any
 
 
 DEFAULT_MAX_BYTES = 8000
 MIN_MAX_CHARS = 1024
 CURSOR_VERSION = 1
+IS_WINDOWS = os.name == "nt"
 _FIELDS = {"version", "session_id", "fingerprint", "operation", "options", "offset"}
+
+
+def _powershell_literal(value):
+    return "'" + re.sub(r"['\u2018\u2019\u201a\u201b]", lambda match: match[0] * 2, value) + "'"
+
+
+def format_command(argv):
+    if not IS_WINDOWS:
+        return shlex.join(argv)
+    program, *args = argv
+    # Windows PowerShell 5.1 can drop quotes and empty arguments when it
+    # invokes native commands. Pass the native argument string in those cases.
+    if any(not arg or '"' in arg or (arg.endswith("\\") and re.search(r"\s", arg)) for arg in args):
+        native_args = _powershell_literal(subprocess.list2cmdline(args))
+        return ("$global:LASTEXITCODE = (Start-Process -NoNewWindow -Wait -PassThru "
+                f"-FilePath {_powershell_literal(program)} -ArgumentList {native_args}).ExitCode")
+    quoted = [arg if re.fullmatch(r"[A-Za-z0-9_.:/-]+", arg) else _powershell_literal(arg) for arg in args]
+    return " ".join(["&", _powershell_literal(program), *quoted])
 
 
 def _json_value(value: Any) -> bool:
@@ -109,7 +130,7 @@ def changed_session_error(previous, session_id, prefix, max_chars, max_bytes, *,
     if previous["session_id"] != session_id:
         return ValueError("Cursor belongs to another session; restart the selected view.")
     operation = previous["operation"]
-    restart = shlex.join([*prefix, operation, session_id,
+    restart = format_command([*prefix, operation, session_id,
                           *_view_flags(operation, previous["options"] if options is None else options),
                           *_budget_flags(max_chars, max_bytes)])
     return ValueError(f"Session changed since the previous page.\nRestart with: {restart}")
@@ -170,7 +191,7 @@ def render_page(
             footer += "\nEnd of selected view."
         else:
             token = _encode(dict(state, offset=end))
-            footer += "\nNext: " + shlex.join([*prefix, operation, session_id, *budget, "--cursor", token])
+            footer += "\nNext: " + format_command([*prefix, operation, session_id, *budget, "--cursor", token])
         return (f"# Pickup page: characters {start}:{end}/{len(content)}\n\n"
                 + content[start:end] + "\n\n---\n" + footer)
 

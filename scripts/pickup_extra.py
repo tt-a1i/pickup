@@ -138,7 +138,11 @@ def parse_kimi(path, on_error=None):
 
 
 def open_readonly_db(path):
-    return sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=0.2)
+    uri = Path(path).resolve().as_uri()
+    if uri.startswith('file://') and not uri.startswith('file:///'):
+        # SQLite builds can reject a URI authority. Put a UNC share in the path.
+        uri = 'file://' + uri[len('file:'):]
+    return sqlite3.connect(uri + '?mode=ro', uri=True, timeout=0.2)
 
 
 _INDEXED_CHUNK_COLUMNS = 'chunk_first_step, user_step_byte_offsets, agent_step_byte_offsets, user_body, agent_body'

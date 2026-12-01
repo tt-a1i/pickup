@@ -3,8 +3,10 @@ import json
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import pickup_paging as paging
@@ -23,7 +25,7 @@ class PagingTests(unittest.TestCase):
         start, end, total = map(int, match.groups())
         payload = page[match.end():match.end() + end - start]
         next_lines = [line for line in page.splitlines() if line.startswith('Next: ')]
-        token = shlex.split(next_lines[-1][6:])[-1] if next_lines else None
+        token = re.search(r'--cursor ([A-Za-z0-9_-]+)', next_lines[-1])[1] if next_lines else None
         return start, end, total, payload, token
 
     def test_huge_first_turn_unicode_and_whitespace_reconstruct_exactly(self):
@@ -85,14 +87,45 @@ class PagingTests(unittest.TestCase):
 
     def test_cursor_recovers_options_and_quotes_command_arguments(self):
         options = {'grep': 'quoted "needle" 中文', 'with_tools': True, 'turns': None}
-        page = self.page('x' * 5000, options=options,
-                         command_prefix=['/a path/python3', '/skill path/pickup.py'])
+        with patch.object(paging, 'IS_WINDOWS', False):
+            page = self.page('x' * 5000, options=options,
+                             command_prefix=['/a path/python3', '/skill path/pickup.py'])
         token = self.unpack(page)[4]
         data = paging.decode_cursor(token)
         self.assertEqual(data['options'], options)
         command = shlex.split(page.split('Next: ')[-1])
         self.assertEqual(command, ['/a path/python3', '/skill path/pickup.py',
                                    'read', 'codex:full-session-id', '--max-chars', '1400', '--cursor', token])
+
+    def test_windows_next_and_restart_quote_powershell_arguments(self):
+        prefix = [r'C:\Program Files\Python313\python.exe', r"C:\My Skills\O'Brien & Co\pickup.py"]
+        options = {'grep': "needle's $env:PATH & 中文"}
+        with patch.object(paging, 'IS_WINDOWS', True):
+            page = self.page('x' * 5000, options=options, command_prefix=prefix)
+            token = self.unpack(page)[4]
+            state = paging.decode_cursor(token)
+            restart = str(paging.changed_session_error(state, state['session_id'], prefix, 1400, None))
+        quoted = r"& 'C:\Program Files\Python313\python.exe' 'C:\My Skills\O''Brien & Co\pickup.py'"
+        self.assertIn(f'Next: {quoted} read codex:full-session-id --max-chars 1400 --cursor {token}', page)
+        self.assertEqual(restart.splitlines()[1], f"Restart with: {quoted} read codex:full-session-id"
+                                                " --grep 'needle''s $env:PATH & 中文' --max-chars 1400")
+
+    def test_windows_restart_preserves_literal_double_quotes(self):
+        with patch.object(paging, 'IS_WINDOWS', True):
+            previous = {'session_id': 'codex:id', 'operation': 'read', 'options': {'grep': 'say "hello"'}}
+            restart = paging.changed_session_error(previous, 'codex:id', ['python.exe', 'pickup.py'], None, None)
+        args = subprocess.list2cmdline(['pickup.py', 'read', 'codex:id', '--grep', 'say "hello"'])
+        self.assertIn("-FilePath 'python.exe' -ArgumentList '" + args + "').ExitCode", str(restart))
+
+    def test_windows_commands_escape_all_powershell_single_quote_delimiters(self):
+        for delimiter in ("'", '\u2018', '\u2019', '\u201a', '\u201b'):
+            with self.subTest(delimiter=delimiter), patch.object(paging, 'IS_WINDOWS', True):
+                value = f'before{delimiter}after & $env:PATH'
+                escaped = f'before{delimiter}{delimiter}after & $env:PATH'
+                direct = paging.format_command(['python.exe', 'pickup.py', '--grep', value])
+                self.assertEqual(direct, f"& 'python.exe' pickup.py --grep '{escaped}'")
+                native = paging.format_command(['python.exe', 'pickup.py', '--grep', value + ' "quoted"'])
+                self.assertIn(f"-ArgumentList 'pickup.py --grep \"{escaped} \\\"quoted\\\"\"'", native)
 
     def test_changed_source_session_or_options_fail(self):
         token = self.unpack(self.page('x' * 5000))[4]

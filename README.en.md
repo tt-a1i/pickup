@@ -9,7 +9,7 @@
 *Cross-project, cross-tool local session discovery and progressive reading — zero format conversion, zero background daemons, zero third-party dependencies.*
 
 <p>
-  <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.10%2B-2563EB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+"></a>
+  <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.9%2B-2563EB?style=flat-square&logo=python&logoColor=white" alt="Python 3.9+"></a>
   <img src="https://img.shields.io/badge/Dependencies-Zero%20(stdlib)-10B981?style=flat-square" alt="Zero Dependencies">
   <img src="https://img.shields.io/badge/Agents-7%20Supported-0EA5E9?style=flat-square" alt="7 Agents Supported">
   <img src="https://img.shields.io/badge/Mode-Local%20Read--Only-F59E0B?style=flat-square" alt="Local Read-Only">
@@ -49,13 +49,15 @@ You explored an architecture in **Antigravity** and want **Codex** to implement 
 | **Kimi Code** | `~/.kimi-code/sessions/` | Committed main-agent and subagent messages, deduplicating replay events |
 | **Devin CLI** | `~/.local/share/devin/cli/sessions.db` | Read-only SQLite query along the active message branch |
 
-> Adapters reflect observed macOS storage formats. Paths and formats may work on other Unix-like systems but are not yet verified across OSes, and client updates may change formats over time. Cloud-only web sessions, binary attachments, and separate subagent histories are outside completeness guarantees.
+On Windows, the home-relative stores above are under `%USERPROFILE%`, such as `%USERPROFILE%\.codex` and `%USERPROFILE%\.gemini\antigravity`. Pickup also checks `%LOCALAPPDATA%` and `%APPDATA%` for layouts such as `Codex\sessions`, `Claude\projects`, `Antigravity\brain`, `Qoder\projects`, `Pi\agent\sessions`, and `Kimi Code\sessions`. Devin CLI can use `devin\cli\sessions.db` under either AppData root.
+
+Pickup honors `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `QODER_CONFIG_DIR`, `QODERCN_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`, and `KIMI_SHARE_DIR`. Client updates can change storage formats. Coverage depends on the transcripts and metadata each client retains locally.
 
 ---
 
 ## Installation
 
-Requires **Python 3.9+**. Reading Zstandard-compressed Codex records uses the Python 3.14+ standard library, system `libzstd`, or the `zstd` command.
+Pickup runs on **macOS, Linux, and Windows** with **Python 3.9+** and no Python packages to install. For Zstandard-compressed Codex records, it tries the Python 3.14+ standard library, the system `libzstd` library, and the `zstd` command, in that order.
 
 ### 1. Clone and verify the CLI
 
@@ -65,7 +67,9 @@ cd pickup
 python3 scripts/pickup.py --help
 ```
 
-Optional shell alias in `~/.zshrc` or `~/.bashrc`:
+On Windows, use `python .\scripts\pickup.py --help` from the repository root. Commands printed by `Next:`, `Restart with:`, and `open match:` are ready to paste into PowerShell.
+
+On macOS or Linux, you can define a shell alias in `~/.zshrc` or `~/.bashrc`.
 
 ```bash
 alias pickup='python3 /absolute/path/to/pickup/scripts/pickup.py'
@@ -73,7 +77,9 @@ alias pickup='python3 /absolute/path/to/pickup/scripts/pickup.py'
 
 ### 2. Install as an Agent Skill (Recommended)
 
-From the repository root, run the commands for each client you use. Link the whole repository so both `SKILL.md` and `scripts/` are available. If the target already exists as a file, directory, or symlink, inspect and preserve it until you decide how to handle it; these commands will not overwrite it.
+On Windows, copy `SKILL.md` and the `scripts` directory into a `pickup` folder under the client's skills directory. The examples below show the default skills directories.
+
+On macOS or Linux, run the commands for each client from the repository root. Link the whole repository so both `SKILL.md` and `scripts/` are available. If a target already exists, inspect it before changing it.
 
 ```bash
 # Codex
@@ -97,7 +103,7 @@ Install separately for each client. In a new Codex App chat, type `$pickup` and 
 
 Open a known ID or link directly with `show`. When a search result already gives a turn, run its `open match` command or use `read <uid> --turns X-Y`. Use the outline to choose turns when needed.
 
-Run from the repository root (or replace `python3 scripts/pickup.py` with `pickup` if aliased).
+Run from the repository root. Use `python .\scripts\pickup.py` on Windows or `pickup` if you configured an alias.
 
 ### 1. Find candidates
 

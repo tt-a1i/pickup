@@ -6,6 +6,7 @@ import ctypes
 import ctypes.util
 from functools import lru_cache
 import io
+import os
 from pathlib import Path
 import re
 import shutil
@@ -97,12 +98,59 @@ class _ZstdBuffer(ctypes.Structure):
     _fields_ = [('data', ctypes.c_void_p), ('size', ctypes.c_size_t), ('pos', ctypes.c_size_t)]
 
 
+def _windows_exec_dirs():
+    dirs = []
+    for entry in os.get_exec_path():
+        directory = entry.strip('"').strip()
+        if not directory:
+            continue
+        path = Path(directory)
+        if path.is_absolute():
+            dirs.append(path)
+    return list(dict.fromkeys(dirs))
+
+
+def zstd_command():
+    if sys.platform == 'win32':
+        for directory in _windows_exec_dirs():
+            candidate = directory / 'zstd.exe'
+            if candidate.is_file():
+                return str(candidate.resolve())
+        return None
+    return shutil.which('zstd')
+
+
+def _zstd_candidates():
+    if sys.platform == 'win32':
+        names = ('libzstd.dll', 'zstd.dll')
+        command = zstd_command()
+        dirs = [Path(command).parent, Path(command).resolve().parent] if command else []
+        dirs.extend(_windows_exec_dirs())
+        # ctypes loads DLLs from an explicit absolute path so CWD is never searched.
+        for directory in dict.fromkeys(dirs):
+            for name in names:
+                candidate = directory / name
+                if candidate.is_file():
+                    yield candidate.resolve()
+        found = ctypes.util.find_library('zstd')
+        if found and Path(found).is_absolute():
+            yield Path(found).resolve()
+        return
+    elif sys.platform == 'darwin':
+        names = ('libzstd.dylib',)
+        command = zstd_command()
+        if command:
+            yield Path(command).resolve().parent.parent / 'lib' / names[0]
+    else:
+        names = ('libzstd.so', 'libzstd.so.1')
+    yield ctypes.util.find_library('zstd')
+    yield from names
+
+
 @lru_cache(maxsize=1)
 def zstd_library():
-    """Find the system library, including Homebrew beside the zstd executable."""
-    command = shutil.which('zstd')
-    sibling = Path(command).resolve().parent.parent / 'lib' / 'libzstd.dylib' if command else None
-    for name in (sibling, ctypes.util.find_library('zstd')):
+    """Load the platform's Zstandard streaming library when available."""
+    for name in dict.fromkeys(_zstd_candidates()):
         if not name:
             continue
         try:

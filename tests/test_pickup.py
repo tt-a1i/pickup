@@ -1,9 +1,11 @@
 import contextlib
+from contextlib import closing
 import importlib.util
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -15,6 +17,54 @@ spec = importlib.util.spec_from_file_location('pickup', SCRIPTS / 'pickup.py')
 p = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = p
 spec.loader.exec_module(p)
+
+
+class WindowsPathTests(unittest.TestCase):
+    def test_antigravity_workspaces_decode_drives_escapes_and_unc_shares(self):
+        cases = {
+            '["file:///c%3A/Users/foo/Some%20Project%23"]': 'c:/Users/foo/Some Project#',
+            'file:///C:/Users/foo/proj': 'C:/Users/foo/proj',
+            'file://server/share/folder': '//server/share/folder',
+            'file:///home/user/%E6%9C%83%E8%A9%B1': '/home/user/會話',
+        }
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(p.antigravity_workspace(value), expected)
+
+    def test_windows_record_keys_ignore_drive_case_and_separator_style(self):
+        with patch.object(p, 'HOME', PureWindowsPath(r'C:\Users\Foo')):
+            native = p.record_key(PureWindowsPath(r'C:\Users\Foo\.codex\sessions\rollout.jsonl'))
+            mixed = p.record_key(PureWindowsPath('c:/users/foo/.CODEX/Sessions/rollout.jsonl'))
+            external = p.record_key(PureWindowsPath('d:/users/foo/.codex/sessions/rollout.jsonl'))
+        self.assertEqual(native, mixed)
+        self.assertNotEqual(native, external)
+
+    def test_windows_devin_discovery_checks_both_appdata_roots_and_respects_home(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp) / 'profile'
+            local = home / 'redirected local'
+            roaming = home / 'redirected roaming'
+            for root, sid in ((local, 'local'), (roaming, 'roaming'),
+                              (home / '.local/share', 'unix-style'),
+                              (Path(temp) / 'external appdata', 'outside')):
+                db = root / 'devin/cli/sessions.db'
+                db.parent.mkdir(parents=True)
+                with closing(sqlite3.connect(db)) as connection, connection:
+                    connection.execute('CREATE TABLE sessions (id, working_directory, title, last_activity_at, hidden)')
+                    connection.execute('INSERT INTO sessions VALUES (?, ?, ?, ?, ?)',
+                                       (sid, r'C:\Users\Foo\Project', '会话', 1700000000, 0))
+            env = {'LOCALAPPDATA': str(local), 'APPDATA': str(roaming)}
+            with patch.object(p, 'IS_WINDOWS', True), patch.object(p, 'HOME', home), patch.dict(os.environ, env, clear=True):
+                self.assertEqual({meta.raw_id for meta in p.discover_all(['devin'])}, {'local', 'roaming', 'unix-style'})
+                os.environ.update(LOCALAPPDATA=str(Path(temp) / 'external appdata'), APPDATA=str(Path(temp) / 'external appdata'))
+                self.assertEqual([meta.raw_id for meta in p.discover_all(['devin'])], ['unix-style'])
+
+    def test_windows_output_validation_rejects_device_names_and_streams(self):
+        for value in (r'C:\Exports\NUL.md', r'C:\AUX\out.md', r'C:\Exports\out.md:stream',
+                      r'C:\Exports\out.md.', r'C:\Exports\COM¹.jsonl'):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'Invalid Windows output path'):
+                p.validate_windows_destination(PureWindowsPath(value))
+        p.validate_windows_destination(PureWindowsPath(r'C:\Exports\..\New Folder\会话.md'))
 
 
 class SelectionTests(unittest.TestCase):
@@ -46,11 +96,11 @@ class SelectionTests(unittest.TestCase):
             files = []
             for i in range(305):
                 file = Path(directory) / str(i)
-                file.write_text('needle' if i == 304 else 'other')
+                file.write_text('needle' if i == 304 else 'other', encoding='utf-8')
                 meta = self.meta(str(i))
                 meta.path = file
                 files.append(meta)
-            with patch.dict(os.environ, {}, clear=True), patch.object(p, 'parse_session', side_effect=lambda meta, **kw: ([p.Turn(1, '', meta.path.read_text())], [])):
+            with patch.dict(os.environ, {}, clear=True), patch.object(p, 'parse_session', side_effect=lambda meta, **kw: ([p.Turn(1, '', meta.path.read_text(encoding='utf-8'))], [])):
                 found = p.find_matching_sessions(files, 'needle')
             self.assertEqual(found[0][0].raw_id, '304')
 
@@ -70,7 +120,7 @@ class SelectionTests(unittest.TestCase):
 class HistoryRegressionTests(unittest.TestCase):
     def write(self, directory, agent, rows, name='history.jsonl'):
         path = Path(directory) / name
-        path.write_text('\n'.join(json.dumps(row, ensure_ascii=True) for row in rows))
+        path.write_text('\n'.join(json.dumps(row, ensure_ascii=True) for row in rows), encoding='utf-8')
         return p.SessionMeta(agent + ':test', agent, 'test', path, 1)
 
     def codex_message(self, role, text, **extra):
@@ -136,8 +186,8 @@ class HistoryRegressionTests(unittest.TestCase):
             for suffix in ('1', '2'):
                 sid = '12345678-0000-0000-0000-00000000000' + suffix
                 (root / ('2026-11-16_' + sid + '.jsonl')).write_text(
-                    json.dumps(dict(type='session', id=sid, cwd='/example')))
-            with patch.object(p, 'HOME', home):
+                    json.dumps(dict(type='session', id=sid, cwd='/example')), encoding='utf-8')
+            with patch.object(p, 'HOME', home), patch.dict(os.environ, {}, clear=True):
                 sessions = p.discover_pi()
             self.assertEqual(len({meta.uid for meta in sessions}), 2)
             for meta in sessions:
@@ -148,8 +198,8 @@ class HistoryRegressionTests(unittest.TestCase):
             home = Path(directory)
             root = home / '.pi/agent/sessions/project'
             root.mkdir(parents=True)
-            (root / 'custom.jsonl').write_text(json.dumps(dict(type='session', id='header-session-id')))
-            with patch.object(p, 'HOME', home):
+            (root / 'custom.jsonl').write_text(json.dumps(dict(type='session', id='header-session-id')), encoding='utf-8')
+            with patch.object(p, 'HOME', home), patch.dict(os.environ, {}, clear=True):
                 sessions = p.discover_pi()
             self.assertEqual(sessions[0].raw_id, 'header-session-id')
             self.assertEqual(sessions[0].uid, 'pi:header-session-id')

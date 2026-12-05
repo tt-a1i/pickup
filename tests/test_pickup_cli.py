@@ -895,6 +895,13 @@ class CliTests(unittest.TestCase):
                     db.execute('INSERT INTO thread_items VALUES (?, ?, ?, ?, ?, ?)',
                                (thread, item_type, json.dumps(item), 1_750_000_000_000, ordinal, str(ordinal)))
         self.write([self.message('user', 'preferred rollout')])
+        recent = self.run_cli('list', '--agent', 'codex')
+        self.assertEqual(recent.returncode, 0, recent.stderr)
+        self.assertNotIn('sqlite fixture', recent.stdout)
+        self.assertIn('excluded=1', recent.stderr)
+        self.assertIn('discovery_failed=0', recent.stderr)
+        expanded = self.run_cli('list', '--agent', 'codex', '--model', 'fixture-model', '--include-automated')
+        self.assertIn('sqlite fixture', expanded.stdout)
         show = self.run_cli('show', 'codex:' + sid)
         self.assertEqual(show.returncode, 0, show.stderr)
         self.assertIn('SQLite projected dialogue', show.stdout)
@@ -1220,6 +1227,214 @@ class CliTests(unittest.TestCase):
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertIn('second reply', second.stdout)
         self.assertNotIn('late sibling output', second.stdout)
+
+    def test_missing_codex_catalog_rollout_does_not_mark_discovery_failed(self):
+        state = self.home / '.codex/state_5.sqlite'
+        with closing(sqlite3.connect(state)) as db, db:
+            db.execute('CREATE TABLE threads (id, rollout_path, cwd, title, source, updated_at, model)')
+            db.execute(
+                'INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?)',
+                ('pruned-old-session', str(self.home / 'gone.jsonl'), '/gone', 'old', 'vscode', 100, 'gpt-6.2-sol'),
+            )
+            db.execute(
+                'INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?)',
+                (self.sid, str(self.path), '/fixture', 'live', 'vscode', 200, 'gpt-6.2-astra'),
+            )
+        # Write a rollout without turn_context model to also verify SQLite model backfill.
+        self.write([self.message('user', 'hello live session')])
+        listed = self.run_cli('--agent', 'codex')
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertNotIn('Discovery failed', listed.stderr)
+        self.assertIn('discovery_failed=0', listed.stderr)
+        self.assertIn('models=gpt-6.2-astra', listed.stdout)
+
+    def test_recent_list_hides_automated_codex_exec_unless_requested(self):
+        exec_sid = '01a20000-0000-7000-8000-0000000000aa'
+        exec_path = self.path.with_name(f'rollout-2026-12-05T10-00-00-{exec_sid}.jsonl')
+        with exec_path.open('w', encoding='utf-8') as fh:
+            fh.write(json.dumps({
+                'timestamp': '2026-12-05T10:00:00Z',
+                'type': 'session_meta',
+                'payload': {'id': exec_sid, 'cwd': '/worker', 'source': 'exec', 'originator': 'codex_exec'},
+            }) + '\n')
+            fh.write(json.dumps(self.message('user', '<user_action>\n<context>User initiated a review task.</context>\n</user_action>')) + '\n')
+            fh.write(json.dumps(self.message('assistant', 'automated review finding alpha')) + '\n')
+        self.write([self.message('user', 'interactive human question')])
+
+        recent = self.run_cli('list', '--agent', 'codex')
+        self.assertEqual(recent.returncode, 0, recent.stderr)
+        self.assertIn(self.sid[-8:], recent.stdout)
+        self.assertNotIn(exec_sid[-8:], recent.stdout)
+
+        with_auto = self.run_cli('list', '--agent', 'codex', '--include-automated')
+        self.assertEqual(with_auto.returncode, 0, with_auto.stderr)
+        self.assertIn(exec_sid[-8:], with_auto.stdout)
+        self.assertIn('last prompt: [Codex review]', with_auto.stdout)
+
+        searched = self.run_cli('search', '--agent', 'codex', 'automated review finding alpha')
+        self.assertEqual(searched.returncode, 0, searched.stderr)
+        self.assertIn(exec_sid[-8:], searched.stdout)
+
+        by_opt = self.run_cli('--list', '--agent', 'codex', '--query', 'automated review finding alpha')
+        self.assertEqual(by_opt.returncode, 0, by_opt.stderr)
+        self.assertIn(exec_sid[-8:], by_opt.stdout)
+
+        bad_list = self.run_cli('list', 'unexpected-word')
+        self.assertEqual(bad_list.returncode, 2)
+        bad_search = self.run_cli('search')
+        self.assertEqual(bad_search.returncode, 2)
+
+    def test_catalog_metadata_for_local_rollouts_stays_with_its_store(self):
+        bases = [self.path.parent.parent, self.home / 'other store', self.home / 'uncatalogued']
+        for base in bases:
+            self.write([self.message('user', 'same thread ID')], path=base / 'sessions' / 'one.jsonl')
+        for base, model, originator in ((bases[0], 'first', 'codex_exec'), (bases[1], 'second', None)):
+            with closing(sqlite3.connect(base / 'state_5.sqlite')) as db, db:
+                db.execute('CREATE TABLE threads (id, model, originator)')
+                db.execute('INSERT INTO threads VALUES (?, ?, ?)', (self.sid, model, originator))
+        for order in (bases, bases[::-1]):
+            sessions = pickup.discover_codex(bases=order)
+            actual = {meta.path.parent.parent: (meta.stored_model, meta.is_automated) for meta in sessions}
+            self.assertEqual(actual, {bases[0]: ('first', True), bases[1]: ('second', False), bases[2]: ('', False)})
+        self.write([{'type': 'turn_context', 'payload': {'model': 'actual'}},
+                    self.message('user', 'real prompt')], path=bases[0] / 'sessions' / 'one.jsonl')
+        shown = self.run_cli('list', '--agent', 'codex', '--include-automated', '--model', 'actual')
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertIn('models=actual', shown.stdout)
+        self.assertNotIn('first', shown.stdout)
+
+    def test_shared_external_rollout_keeps_catalog_metadata(self):
+        external = self.home / 'shared.jsonl'
+        self.write([self.message('user', 'shared rollout')], path=external)
+        bases = [self.path.parent.parent, self.home / 'second']
+        for base, model, source in ((bases[0], None, None), (bases[1], 'catalog-model', 'exec')):
+            base.mkdir(exist_ok=True)
+            with closing(sqlite3.connect(base / 'state_5.sqlite')) as db, db:
+                db.execute('CREATE TABLE threads (id, rollout_path, model, source)')
+                db.execute('INSERT INTO threads VALUES (?, ?, ?, ?)', (self.sid, str(external), model, source))
+        for order in (bases, bases[::-1]):
+            sessions = pickup.discover_codex(bases=order)
+            self.assertEqual([(m.path, m.stored_model, m.is_automated) for m in sessions],
+                             [(external, 'catalog-model', True)])
+
+    def test_exec_resume_and_catalog_only_source_with_list_filters(self):
+        rows = [self.message('user', 'first request'), self.message('user', 'resumed request')]
+        self.write(rows)
+        with closing(sqlite3.connect(self.path.parent.parent / 'state_5.sqlite')) as db, db:
+            db.execute('CREATE TABLE threads (id, source, model)')
+            db.execute('INSERT INTO threads VALUES (?, ?, ?)', (self.sid, '"exec"', 'fixture-model'))
+        filters = ('--agent', 'codex', '--since', '2000-01-01', '--model', 'fixture-model')
+        hidden = self.run_cli('list', *filters)
+        self.assertEqual(hidden.returncode, 1, hidden.stderr)
+        self.assertIn('excluded=1, attempted=0', hidden.stderr)
+        self.assertIn('--include-automated', hidden.stdout)
+        for args in [('list', '--include-automated', *filters), ('search', 'resumed request', *filters),
+                     ('codex:' + self.sid,), ('show', self.sid), ('read', self.sid, '--all')]:
+            with self.subTest(args=args):
+                found = self.run_cli(*args)
+                self.assertEqual(found.returncode, 0, found.stderr)
+                self.assertIn('resumed request', found.stdout)
+        dest = self.home / 'resume.md'
+        self.assertEqual(self.run_cli('export', self.sid, '-o', str(dest)).returncode, 0)
+        self.assertIn('resumed request', dest.read_text(encoding='utf-8'))
+
+    def test_catalog_path_diagnostics_do_not_drop_sqlite_fallback(self):
+        bad = self.home / 'invalid.jsonl'
+        bad.write_text('corrupt', encoding='utf-8')
+        mismatch = self.home / 'mismatch.jsonl'
+        self.write([], sid='another-id', path=mismatch)
+        for path, fails in [(self.home / 'gone', False), (self.home, True), (bad, True), (mismatch, True)]:
+            for history in (None, self.home / 'history.sqlite'):
+                with self.subTest(path=path, history=history):
+                    errors = []
+                    row = dict(raw_id=self.sid, rollout_path=path, path=history, mtime=0, is_subagent=False, cwd='')
+                    meta = pickup.codex_catalog_session(row, lambda *args: errors.append(args))
+                    self.assertEqual(errors, [('codex', 'catalog rollout could not be read')] if fails else [])
+                    self.assertEqual(meta.path if meta else None, history)
+
+    def test_catalog_denied_path_does_not_abort_store(self):
+        denied = self.home / 'denied.jsonl'
+        self.write([self.message('user', 'available')], sid='good', path=self.home / 'good.jsonl')
+        with closing(sqlite3.connect(self.path.parent.parent / 'state_5.sqlite')) as db, db:
+            db.execute('CREATE TABLE threads (id, rollout_path)')
+            db.executemany('INSERT INTO threads VALUES (?, ?)',
+                           [('denied', str(denied)), ('good', str(self.home / 'good.jsonl'))])
+        stat = Path.stat
+
+        def check(path, *args, **kwargs):
+            if path == denied:
+                raise PermissionError('access denied')
+            return stat(path, *args, **kwargs)
+
+        errors = []
+        with patch.object(Path, 'stat', check):
+            sessions = pickup.discover_codex(bases=[self.path.parent.parent], on_error=lambda *e: errors.append(e))
+        self.assertEqual([meta.raw_id for meta in sessions], ['good'])
+        self.assertEqual(errors, [('codex', 'catalog rollout could not be read')])
+
+    def test_catalog_dangling_symlink_is_reported(self):
+        link = self.home / 'link.jsonl'
+        try:
+            link.symlink_to(self.home / 'missing target')
+        except OSError as error:
+            self.skipTest(f'symlink unavailable: {error}')
+        errors = []
+        row = dict(raw_id=self.sid, rollout_path=link, path=None)
+        self.assertIsNone(pickup.codex_catalog_session(row, lambda *args: errors.append(args)))
+        self.assertEqual(errors, [('codex', 'catalog rollout could not be read')])
+
+    def test_search_aliases_help_and_literal_query_arguments(self):
+        self.write([self.message('user', 'list search -flag')])
+        for mode in ('list', 'search'):
+            help_result = self.run_cli(mode, '--help')
+            self.assertEqual(help_result.returncode, 0)
+            self.assertIn('usage: pickup ' + mode, help_result.stdout)
+            self.assertNotIn('Scan started', help_result.stderr)
+        for args in [('--query', 'list'), ('--', 'search'), ('search', '--', '-flag'),
+                     ('--list', '--query', 'search')]:
+            with self.subTest(args=args):
+                found = self.run_cli(*args)
+                self.assertEqual(found.returncode, 0, found.stderr)
+                self.assertIn('user, Turn 1', found.stdout)
+        self.assertEqual(self.run_cli('search', 'list', '--query', 'search').returncode, 2)
+        self.assertEqual(self.run_cli('--query', '  ').returncode, 2)
+
+    def test_rollout_originator_and_interactive_native_review(self):
+        review = '<user_action>\n<context>User initiated a review task.</context>\n</user_action>'
+        self.write([self.message('user', review)])
+        auto = self.path.with_name('automated.jsonl')
+        auto.write_text('\n'.join(json.dumps(row) for row in [
+            {'type': 'session_meta', 'payload': {'id': 'worker', 'originator': 'codex_exec'}},
+            self.message('user', review),
+        ]), encoding='utf-8')
+        os.utime(auto, (100, 100))
+        listed = self.run_cli('list', '--limit', '1', '--agent', 'codex')
+        self.assertIn('last prompt: [Codex review]', listed.stdout)
+        self.assertIn('excluded=1, attempted=1', listed.stderr)
+        self.assertIn('unscanned=0', listed.stderr)
+        self.assertNotIn('codex:worker', listed.stdout)
+
+    def test_last_prompt_skips_claude_internal_wrapper_turns(self):
+        claude_dir = self.home / '.claude/projects/-fixture'
+        claude_dir.mkdir(parents=True, exist_ok=True)
+        sid = '11111111-2222-3333-4444-555555555555'
+        path = claude_dir / f'{sid}.jsonl'
+        records = [
+            {'type': 'user', 'uuid': 'u1', 'sessionId': sid, 'cwd': '/fixture',
+             'timestamp': '2026-12-05T10:00:00Z',
+             'message': {'role': 'user', 'content': '请帮我排查线上慢查询'}},
+            {'type': 'assistant', 'uuid': 'a1', 'parentUuid': 'u1', 'sessionId': sid,
+             'timestamp': '2026-12-05T10:00:05Z',
+             'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': '好的，正在查'}]}},
+            {'type': 'user', 'uuid': 'u2', 'parentUuid': 'a1', 'sessionId': sid,
+             'timestamp': '2026-12-05T10:01:00Z',
+             'message': {'role': 'user', 'content': '<task-notification><task-id>abc</task-id></task-notification>'}},
+        ]
+        path.write_text('\n'.join(json.dumps(r) for r in records) + '\n', encoding='utf-8')
+        listed = self.run_cli('--agent', 'claude')
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn('last prompt: 请帮我排查线上慢查询', listed.stdout)
+        self.assertNotIn('<task-notification>', listed.stdout)
 
 
 if __name__ == '__main__':

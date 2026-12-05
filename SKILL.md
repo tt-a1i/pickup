@@ -17,7 +17,7 @@ pickup show <id-or-link>
 pickup read <uid> --grep '<keyword>'
 ```
 
-With a known ID or link, open it directly. When a candidate gives a turn, run its `open match` command or use `read <uid> --turns X-Y` immediately. Use `show` for the outline when you need to choose turns. `--with-tools` adds brief tool output snippets. For exact commands, exit codes, tool call IDs, or subagent spawns, inspect `source_file` or use `export <uid> --format raw --output <new-path>` where raw events are available.
+With a known ID or link, open it directly. When a candidate gives a turn, run its `open match` command or use `read <uid> --turns X-Y` immediately. Use `show` for the outline and `show <uid> --tail N` to adjust the number of recent turns. Avoid piping `show` or `read` through `head` or `tail`, which can clip `Next:` and `complete=`. `--with-tools` adds brief tool output snippets. For exact commands, exit codes, tool call IDs, or subagent spawns, inspect `source_file` or use `export <uid> --format raw --output <new-path>` where raw events are available.
 
 `show` and `read` default to 8,000 UTF-8 bytes per page, including `Next:` and `complete=`. Follow the `Next:` command when more of the selected view is needed. Capture the footer. If the host clips it, rerun with a smaller `--max-bytes`. Explicit `--max-chars` alone permits up to four bytes per character. Set both flags to enforce both limits. A stale cursor prints a `Restart with:` command for its original view.
 
@@ -26,11 +26,13 @@ Read depth follows the request. For the full decoded dialogue, use `read <uid> -
 ## Find the session when needed
 
 ```bash
-pickup '<distinctive quote, title, or topic>'
-pickup
+pickup search '<distinctive quote, title, or topic>'
+pickup list
 ```
 
-Search results and recent lists are candidates. Use the role, excerpt, and turn to choose. Keep the exact wording of a distinctive phrase from a quote or screenshot. Use `--agent` for a known source and `--project`, `--since`, or `--model` for supplied clues. If several records remain plausible, present the candidates. Without a clue, list recent sessions and ask the user to choose. Use the record UID from the ambiguity message when multiple files share an ID.
+`pickup` and `pickup list` list recent candidates. Search with `pickup <query>`, `pickup search <query>`, or `pickup --query TEXT`. To search for a command name or leading dash, use `pickup --query list`, `pickup --query search`, or `pickup search -- -flag`.
+
+Use the role, excerpt, and turn to choose. Keep the exact wording of a distinctive phrase from a quote or screenshot. Use `--agent` for a known source and `--project`, `--since`, or `--model` for supplied clues. Recent lists hide sessions started by Codex `exec`, including resumed sessions. Model and date filters also follow this rule. Add `--include-automated` to list them. Keyword searches and direct ID lookups include them. If several records remain plausible, present the candidates. Without a clue, list recent sessions and ask the user to choose. Use the record UID from the ambiguity message when multiple files share an ID.
 
 Open local Antigravity, Codex, Claude Code, Qoder, and Kimi Code subagents directly by ID. Add `--include-subagents` to search or list them. Qoder reads follow the active branch. Search and `read --grep` also find off-branch passages. Open those turns with `--all-branches --turns X`.
 

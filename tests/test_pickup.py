@@ -86,6 +86,27 @@ class SelectionTests(unittest.TestCase):
             found = p.find_matching_sessions([own, prior], None)
         self.assertEqual([m.raw_id for m, _, _ in found], ['prior'])
 
+    def test_candidate_preview_handles_wrappers_without_rewriting_turns(self):
+        event = '<TASK-NOTIFICATION id="1"><task-notification>nested</task-notification></TASK-NOTIFICATION>'
+        review = '<USER_ACTION>\n<Context>User initiated a review task.</Context></USER_ACTION>'
+        other = '<user_action><action>explain</action>Quote: User initiated a review task</user_action>'
+        explicit_other = review.replace('</USER_ACTION>', '<action>explain</action></USER_ACTION>')
+        for agent, prompts, expected in [
+                ('claude', [], ''), ('claude', [' ', event, '<bash-input/>'], ''),
+                ('claude', ['question', '<command-name>/run</command-name>', event, '\t'], 'question'),
+                ('claude', ['question', '<SyStEm_MeSsAgE>internal</SyStEm_MeSsAgE>'], 'question'),
+                ('claude', [event + '<local-command-stdout>ok</local-command-stdout> Real question?'], 'Real question?'),
+                ('claude', ['<local-commandant>real</local-commandant>'], '<local-commandant>real</local-commandant>'),
+                ('codex', [review], '[Codex review]'), ('codex', [other], p.one_line(other, 70)),
+                ('codex', [explicit_other], p.one_line(explicit_other, 70)),
+                ('codex', ['<user_action><action>review</action></user_action>'], '[Codex review]'),
+                ('claude', [review], p.one_line(review, 70)), ('codex', [event], p.one_line(event, 70))]:
+            with self.subTest(agent=agent, prompts=prompts):
+                turns = [p.Turn(i, '', prompt) for i, prompt in enumerate(prompts, 1)]
+                turns.append(p.Turn(99, '', 'off branch', off_branch=True))
+                self.assertEqual(p.format_last_prompt(turns, agent), expected)
+                self.assertEqual([turn.user_text for turn in turns[:-1]], prompts)
+
     def test_claude_uses_explicit_local_id_instead_of_remote_id(self):
         with patch.dict(os.environ, {'CLAUDE_SESSION_ID': 'local-id',
                                      'CLAUDE_CODE_BRIDGE_SESSION_ID': 'session_remote'}, clear=True):

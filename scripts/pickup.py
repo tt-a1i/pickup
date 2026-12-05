@@ -25,6 +25,7 @@ import pathlib
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -166,6 +167,7 @@ class SessionMeta:
     indexed_chunks: list[tuple[Any, ...]] | None = field(default=None, repr=False)
     history_path: pathlib.Path | None = field(default=None, repr=False)
     history_mtime: float | None = field(default=None, repr=False)
+    is_automated: bool = False
 
 
 SOURCE_FIDELITY = {
@@ -541,40 +543,56 @@ def codex_state_db(base=None) -> pathlib.Path | None:
     return next(iter(state_files), None)
 
 
+def codex_catalog_header(rollout, session_id):
+    try:
+        info = rollout.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        try:
+            rollout.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None  # The catalog outlived the rollout.
+        raise  # A directory entry remains, e.g. a dangling symbolic link.
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError("Rollout is not a regular file")
+    with open_codex_log(rollout, header_only=True) as stream:
+        count = 0
+        for line in stream:
+            if not line.strip():
+                continue
+            count += 1
+            record = json.loads(line)
+            if not isinstance(record, dict) or not isinstance(record.get("type"), str):
+                raise ValueError("Expected a rollout record")
+            if record["type"] == "session_meta":
+                payload = record.get("payload")
+                if not isinstance(payload, dict):
+                    raise ValueError("Invalid session metadata")
+                if payload.get("id") is not None and payload["id"] != session_id:
+                    raise ValueError("Rollout ID mismatch")
+                return payload, info.st_mtime
+            if count == 25:
+                break
+        if not count:
+            raise ValueError("Empty rollout")
+    return {}, info.st_mtime  # Older rollouts may lack a session_meta record.
+
+
 def codex_catalog_session(row, on_error=None):
     rollout = row.pop("rollout_path")
     if rollout is not None:
         try:
-            if not rollout.is_file():
-                raise OSError("Rollout is not a regular file")
-            header_records = []
-            with open_codex_log(rollout, header_only=True) as stream:
-                for line in stream:
-                    if not line.strip():
-                        continue
-                    rec = json.loads(line)
-                    if not isinstance(rec, dict) or not isinstance(rec.get("type"), str):
-                        raise ValueError("Expected a rollout record")
-                    header_records.append(rec)
-                    if rec["type"] == "session_meta" or len(header_records) >= 25:
-                        break
-            if not header_records:
-                raise ValueError("Empty rollout")
-            meta_rec = next((r for r in header_records if r["type"] == "session_meta"), None)
-            payload = meta_rec.get("payload") if meta_rec else None
-            if isinstance(payload, dict):
-                declared_id = payload.get("id")
-                if isinstance(declared_id, str) and declared_id and declared_id != row["raw_id"]:
-                    raise ValueError("Rollout ID mismatch")
-            mtime = rollout.stat().st_mtime
+            header = codex_catalog_header(rollout, row["raw_id"])
         except (OSError, ValueError):
-            if row["path"] is None and on_error:
+            header = None
+            if on_error:
                 on_error("codex", "catalog rollout could not be read")
-        else:
-            if isinstance(payload, dict):
-                source = payload.get("source")
-                row["is_subagent"] |= isinstance(source, dict) and "subagent" in source
-                row["cwd"] = payload.get("cwd") or row["cwd"]
+        if header is not None:
+            payload, mtime = header
+            source = payload.get("source")
+            row["is_subagent"] |= isinstance(source, dict) and "subagent" in source
+            row["is_automated"] = (row.get("is_automated", False) or source == "exec"
+                                   or payload.get("originator") == "codex_exec")
+            row["cwd"] = payload.get("cwd") or row["cwd"]
             if row["path"] is not None:
                 row["history_path"] = row["path"]
                 row["history_mtime"] = row["mtime"]
@@ -589,10 +607,10 @@ def codex_catalog_session(row, on_error=None):
 def discover_codex(on_error=None, *, include_subagents=False, bases=None) -> list[SessionMeta]:
     bases = codex_bases() if bases is None else bases
     out: list[SessionMeta] = []
-    file_ids_by_base = {base: set() for base in bases}
+    paths_by_base = {base: [] for base in bases}
     rollout_ids_by_path = {}
     rollouts_by_path: dict[pathlib.Path, SessionMeta] = {}
-    files = ((base, root.name, path) for base in file_ids_by_base for root in codex_roots([base])
+    files = ((base, root.name, path) for base in paths_by_base for root in codex_roots([base])
              for path in root.rglob("*.jsonl*")
              if path.name.endswith((".jsonl", ".jsonl.zst")))
     has_zstd = None
@@ -606,10 +624,11 @@ def discover_codex(on_error=None, *, include_subagents=False, bases=None) -> lis
         sid = f.name.removesuffix(".zst").removesuffix(".jsonl")
         cwd = ""
         is_subagent = False
+        is_automated = False
         try:
             resolved = f.resolve()
             if resolved in rollout_ids_by_path:
-                file_ids_by_base[base].add(rollout_ids_by_path[resolved])
+                paths_by_base[base].append(resolved)
                 continue
             st = f.stat()
             with open_codex_log(f, header_only=True) as fh:
@@ -619,19 +638,25 @@ def discover_codex(on_error=None, *, include_subagents=False, bases=None) -> lis
                         break
                     if '"session_meta"' in line:
                         o = json.loads(line)
+                        if o.get("type") != "session_meta":
+                            continue
                         p = o.get("payload") or {}
                         sid = p.get("id") or sid
+                        if not isinstance(sid, str):
+                            raise ValueError("Invalid rollout ID")
                         cwd = p.get("cwd") or ""
                         src = p.get("source")
                         if isinstance(src, dict) and "subagent" in src:
                             is_subagent = True
+                        if src == "exec" or p.get("originator") == "codex_exec":
+                            is_automated = True
                         break
         except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
             if on_error:
                 on_error("codex", "session metadata could not be read")
             continue
 
-        file_ids_by_base[base].add(sid)
+        paths_by_base[base].append(resolved)
         rollout_ids_by_path[resolved] = sid
         if is_subagent and not include_subagents:
             continue
@@ -645,17 +670,27 @@ def discover_codex(on_error=None, *, include_subagents=False, bases=None) -> lis
             cwd=cwd,
             location=location,
             is_subagent=is_subagent,
+            is_automated=is_automated,
         )
         rollouts_by_path[resolved] = item
         out.append(item)
     if has_zstd is False and on_error:
         on_error("codex", "compressed records require Python 3.14, libzstd, or the zstd command")
-    catalog_entries = set()
-    for base, file_ids in file_ids_by_base.items():
+    sqlite_entries = set()
+    for base, paths in paths_by_base.items():
+        file_ids = {rollout_ids_by_path[path] for path in paths}
+        catalog_models = {}
+        automated_ids = set()
         try:
             rows = pickup_extra.discover_codex_history(
-                base / "thread_history_1.sqlite", codex_state_db(base), file_ids, on_error=on_error,
+                base / "thread_history_1.sqlite", codex_state_db(base), file_ids,
+                on_error=on_error, catalog_models=catalog_models, automated_ids=automated_ids,
             )
+            for path in paths:
+                item = rollouts_by_path.get(path)
+                if item is not None:
+                    item.stored_model = catalog_models.get(item.raw_id, item.stored_model)
+                    item.is_automated |= item.raw_id in automated_ids
             for row in rows:
                 if row["is_subagent"] and not include_subagents:
                     continue
@@ -665,15 +700,23 @@ def discover_codex(on_error=None, *, include_subagents=False, bases=None) -> lis
                 resolved = meta.path.resolve()
                 if meta.location == "rollout" and resolved in rollout_ids_by_path:
                     existing = rollouts_by_path.get(resolved)
-                    if existing is not None and existing.raw_id == meta.raw_id and existing.history_path is None and meta.history_path is not None:
-                        existing.history_path = meta.history_path
-                        existing.history_mtime = meta.history_mtime
+                    if existing is not None and existing.raw_id == meta.raw_id:
+                        existing.is_automated |= meta.is_automated
+                        existing.stored_model = existing.stored_model or meta.stored_model
+                        if existing.history_path is None and meta.history_path is not None:
+                            existing.history_path = meta.history_path
+                            existing.history_mtime = meta.history_mtime
                     continue
-                # A SQLite database can contain several distinct sessions.
-                key = (resolved, meta.raw_id if meta.location == "sqlite" else None)
-                if key not in catalog_entries:
-                    catalog_entries.add(key)
-                    out.append(meta)
+                if meta.location == "rollout":
+                    rollout_ids_by_path[resolved] = meta.raw_id
+                    rollouts_by_path[resolved] = meta
+                else:
+                    # A SQLite database can contain several distinct sessions.
+                    key = (resolved, meta.raw_id)
+                    if key in sqlite_entries:
+                        continue
+                    sqlite_entries.add(key)
+                out.append(meta)
         except (OSError, RuntimeError, sqlite3.Error, ValueError, TypeError):
             if on_error:
                 on_error("codex", "SQLite history unavailable; falling back to rollout files")
@@ -698,7 +741,10 @@ CODEX_TOOL_BYTES = re.compile(
 def parse_codex_turns(meta: SessionMeta, *, search_only=False, prefilter=None) -> tuple[list[Turn], list[str]]:
     with open_codex_log(meta.path, binary=search_only) as stream:
         lines = jsonl_byte_lines(stream) if search_only else stream
-        return parse_codex_records(meta, lines, search_only=search_only, prefilter=prefilter)
+        turns, notes = parse_codex_records(meta, lines, search_only=search_only, prefilter=prefilter)
+    if not meta.models and meta.stored_model:
+        meta.models.add(meta.stored_model)
+    return turns, notes
 
 
 def parse_codex_records(meta: SessionMeta, lines, *, search_only=False, prefilter=None) -> tuple[list[Turn], list[str]]:
@@ -735,8 +781,8 @@ def parse_codex_records(meta: SessionMeta, lines, *, search_only=False, prefilte
         if otype == "turn_context":
             if not meta.cwd and p.get("cwd"):
                 meta.cwd = str(p["cwd"])
-            if isinstance(p.get("model"), str) and p["model"]:
-                meta.models.add(p["model"])
+            if isinstance(p.get("model"), str) and p["model"].strip():
+                meta.models.add(p["model"].strip())
 
         if otype != "response_item":
             continue
@@ -1319,7 +1365,7 @@ def source_may_match(meta, prefilter):
 
 def find_matching_sessions(all_metas: list[SessionMeta], query: str | None, limit: int = 8,
                            excluded: set[str] | None = None, report=None, *, by_id=False,
-                           project="", since=None, model="") -> list[tuple[SessionMeta, list[Turn], list[str]]]:
+                           project="", since=None, model="", include_automated=False) -> list[tuple[SessionMeta, list[Turn], list[str]]]:
     q = (query or "").strip()
     q_low = q.lower()
     project = project.lower()
@@ -1333,12 +1379,16 @@ def find_matching_sessions(all_metas: list[SessionMeta], query: str | None, limi
     identity_matches = {id(m) for m in matching_ids(all_metas, q)} if by_id else set()
     for meta in all_metas:
         max_mtime = max(meta.mtime, meta.history_mtime) if meta.history_mtime is not None else meta.mtime
-        if (is_excluded(meta, excluded) or (since is not None and max_mtime < since)
+        if (is_excluded(meta, excluded)
+                or (not q and not by_id and not include_automated and meta.is_automated)
+                or (since is not None and max_mtime < since)
                 or (project and meta.cwd and not workspace_matches(meta.cwd, project))):
             if report:
                 report.excluded(meta.agent)
             continue
         if by_id and id(meta) not in identity_matches:
+            continue
+        if (not q or by_id) and len(results) >= limit:
             continue
         if report:
             report.attempted(meta.agent, meta.uid)
@@ -1374,8 +1424,6 @@ def find_matching_sessions(all_metas: list[SessionMeta], query: str | None, limi
         if not q or by_id:
             meta.match_evidence = "session identifier matched" if by_id else "recent activity; no query supplied"
             results.append((0, meta, turns, notes))
-            if len(results) >= limit:
-                break
             continue
         match = match_evidence(meta, turns, notes, q_low)
         if match:
@@ -1524,12 +1572,62 @@ def rank_reposted_matches(results, keyword):
     return ranked
 
 
+CLAUDE_EVENT_TAG = re.compile(
+    r"<(task-notification|bash-input|command-name|command-message|command-args|"
+    r"local-command(?:-[\w-]+)?|system_message)(?=[\s/>])[^>]*>", re.IGNORECASE,
+)
+CODEX_USER_ACTION = re.compile(
+    r"<user_action\s*>\s*(?:<context\s*>(.*?)</context\s*>\s*)?(?:<action\s*>([^<]*)</action\s*>)?",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def claude_prompt_preview(text: str) -> str:
+    # A message can contain several event blocks followed by the user's text.
+    while opening := CLAUDE_EVENT_TAG.match(text):
+        end = opening.end()
+        if not opening[0].endswith("/>"):
+            depth = 1
+            tag = re.compile(rf"</?{re.escape(opening[1])}(?=[\s/>])[^>]*>", re.IGNORECASE)
+            for token in tag.finditer(text, end):
+                if token[0].startswith("</"):
+                    depth -= 1
+                    if depth == 0:
+                        end = token.end()
+                        break
+                elif not token[0].endswith("/>"):
+                    depth += 1
+            else:
+                return ""
+        text = text[end:].lstrip()
+    return text
+
+
+def format_last_prompt(turns: list[Turn], agent: str) -> str:
+    for turn in reversed(turns):
+        if turn.off_branch:
+            continue
+        text = (turn.user_text or "").strip()
+        if agent == "claude":
+            text = claude_prompt_preview(text)
+        if not text:
+            continue
+        if agent == "codex" and (match := CODEX_USER_ACTION.match(text)):
+            context, action = match.groups()
+            if action is not None:
+                if action.strip().lower() == "review":
+                    return "[Codex review]"
+            elif re.match(r"\s*User initiated a review task\b", context or "", re.IGNORECASE):
+                return "[Codex review]"
+        return one_line(text, 70)
+    return ""
+
+
 def render_candidates_table(items: list[tuple[SessionMeta, list[Turn], list[str]]], query: str | None) -> str:
     lines = ["## Recent / Matching Sessions (Global across all agents)"]
     for idx, (m, turns, _) in enumerate(items, 1):
         label = m.title or (workspace_path(m.cwd).name if m.cwd else "(no-cwd)")
-        latest = next((turn for turn in reversed(turns) if not turn.off_branch), None)
-        last_u = one_line(latest.user_text, 70) if latest else ""
+        last_u = format_last_prompt(turns, m.agent)
         last_prompt = f"   last prompt: {last_u}\n" if last_u else ""
         source = f" | source={m.location}" if m.location else ""
         kind = " | subagent" if m.is_subagent else ""
@@ -1976,14 +2074,32 @@ def main() -> int:
             print(page)
         return 0
 
-    parser = argparse.ArgumentParser(prog="pickup", description="Find local agent sessions across directories. Use show/read for bounded pages or export to save a local file.")
-    parser.add_argument("query", nargs="*", help="Optional quote, title, project name, or keyword")
-    parser.add_argument("--list", action="store_true", help="List candidates (the default; compatibility flag)")
+    explicit_mode = ""
+    if argv and argv[0] in ("list", "search"):
+        explicit_mode = argv[0]
+        argv = argv[1:]
+
+    descriptions = {
+        "": "Find local agent sessions. Use list for recent sessions, search for a query, "
+            "show/read for bounded pages, or export to save a file.",
+        "list": "List recent sessions. Supply --query TEXT to search the candidates.",
+        "search": "Find sessions by quote, title, project name, keyword, or ID. A query is required.",
+    }
+    parser = argparse.ArgumentParser(
+        prog=f"pickup {explicit_mode}".rstrip(), description=descriptions[explicit_mode],
+        epilog="Use 'pickup --query list' or 'pickup --query search' to search for a command name. "
+               "Use 'pickup search -- -flag' for a query starting with a dash.",
+    )
+    if explicit_mode != "list":
+        parser.add_argument("query", nargs="*", help="Quote, title, project name, or keyword")
+    parser.add_argument("--list", action="store_true", help="List candidates (compatibility flag)")
+    parser.add_argument("--query", dest="query_opt", metavar="TEXT", help="Supply the query as one argument")
     parser.add_argument("--agent", choices=AGENTS, help="Discover and search only this source")
     parser.add_argument("--project", metavar="PATH_TEXT", help="Only search workspaces whose paths contain this text")
     parser.add_argument("--since", metavar="YYYY-MM-DD", help="Only search records modified on or after this local date")
-    parser.add_argument("--model", metavar="NAME_TEXT", help="Match model names recorded in Codex, Antigravity, Claude Code, or Qoder transcripts")
+    parser.add_argument("--model", metavar="NAME_TEXT", help="Match recorded model names for Codex, Antigravity, Claude Code, or Qoder")
     parser.add_argument("--include-subagents", action="store_true", help="Include local Antigravity, Codex, Claude Code, Qoder, and Kimi Code subagents")
+    parser.add_argument("--include-automated", action="store_true", help="Include automated headless exec sessions in recent session lists")
     parser.add_argument("--exclude", action="append", default=[], metavar="ID", help="Exclude an exact full ID or UID; repeatable")
     parser.add_argument("--limit", type=int, default=6, help="Candidate count (default: 6)")
     args = parser.parse_args(argv)
@@ -1994,7 +2110,12 @@ def main() -> int:
         since = dt.datetime.combine(dt.date.fromisoformat(args.since), dt.time.min).timestamp() if args.since else None
     except (ValueError, OSError, OverflowError):
         parser.error("--since must be a local date in YYYY-MM-DD format")
-    query = normalize_session_target(" ".join(args.query)) or None
+    positional = getattr(args, "query", [])
+    if args.query_opt is not None and positional:
+        parser.error("choose either a positional query or --query TEXT")
+    query = normalize_session_target(args.query_opt if args.query_opt is not None else " ".join(positional)) or None
+    if not query and (explicit_mode == "search" or args.query_opt is not None):
+        parser.error("a non-empty query is required")
     prefix, _, fragment = (query or "").partition(":")
     explicit_source = prefix.lower() if prefix.lower() in AGENTS and fragment and not re.search(r"\s", fragment) else None
     by_id = bool(explicit_source or FULL_SESSION_ID.fullmatch(query or ""))
@@ -2007,7 +2128,8 @@ def main() -> int:
     metas = discover_all(sources, report=report, include_subagents=args.include_subagents or by_id,
                          batch_indexed_text=bool(query and not by_id))
     matches = find_matching_sessions(metas, query, args.limit, set(args.exclude), report=report, by_id=by_id,
-                                     project=(args.project or "").strip(), since=since, model=model)
+                                     project=(args.project or "").strip(), since=since, model=model,
+                                     include_automated=args.include_automated)
     status = report.coverage_label(report.finish())
     if not matches:
         print(f"Scan coverage: {status}.")
@@ -2015,6 +2137,8 @@ def main() -> int:
             print("No local sessions discovered. Check the source paths and diagnostics above; absent stores differ from failed discovery.")
         else:
             print("No matching sessions found. Check the query, filters, and scan coverage.")
+            if not query and not by_id and not args.include_automated and any(m.is_automated for m in metas):
+                print("Automated exec sessions are hidden in recent lists by default; pass --include-automated to show them.")
         return 1
     print(render_candidates_table(matches, query))
     if by_id:

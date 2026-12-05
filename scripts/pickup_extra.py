@@ -212,13 +212,13 @@ def antigravity_indexed_messages(path, session_id, *, chunks=None):
     return [(role, text, None) for _, _, role, text in sorted(messages, key=lambda entry: entry[:2])]
 
 
-def discover_codex_history(path, state_path, file_ids, *, on_error=None):
+def discover_codex_history(path, state_path, file_ids, *, on_error=None, catalog_models=None, automated_ids=None):
     catalog, children = {}, set()
     if state_path is not None:
         try:
             with closing(open_readonly_db(state_path)) as conn:
                 columns = {row[1] for row in conn.execute('PRAGMA table_info(threads)')}
-                fields = ('id', 'rollout_path', 'cwd', 'title', 'source', 'updated_at', 'model', 'agent_role')
+                fields = ('id', 'rollout_path', 'cwd', 'title', 'source', 'updated_at', 'model', 'agent_role', 'originator')
                 select = ', '.join(field if field in columns else 'NULL' for field in fields)
                 catalog = {row[0]: row[1:] for row in conn.execute(f'SELECT {select} FROM threads')}
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'thread_spawn_edges'").fetchone():
@@ -242,19 +242,28 @@ def discover_codex_history(path, state_path, file_ids, *, on_error=None):
         if on_error:
             on_error('codex', 'SQLite history unavailable; falling back to rollout files')
     sessions = []
-    for sid in sorted((stamps.keys() | catalog.keys()) - file_ids):
-        rollout, cwd, title, source, updated, model, agent_role = catalog.get(sid, (None,) * 7)
-        stamp = stamps.get(sid)
-        if not rollout and stamp is None:
-            continue
+    for sid in sorted(stamps.keys() | catalog.keys()):
+        rollout, cwd, title, source, updated, model, agent_role, originator = catalog.get(sid, (None,) * 8)
+        model = model.strip() if isinstance(model, str) else ''
         try:
             source_data = json.loads(source) if source else None
         except (ValueError, TypeError):
-            source_data = None
+            source_data = source
+        is_automated = source_data == 'exec' or originator == 'codex_exec'
+        if catalog_models is not None and model:
+            catalog_models.setdefault(sid, model)
+        if sid in file_ids:
+            if automated_ids is not None and is_automated:
+                automated_ids.add(sid)
+            continue
+        stamp = stamps.get(sid)
+        if not rollout and stamp is None:
+            continue
         sessions.append(dict(raw_id=sid, path=path if stamp is not None else None,
                              rollout_path=Path(rollout) if rollout else None,
                              mtime=updated or (stamp or 0) / 1000,
                              cwd=cwd or '', title=title or '', stored_model=model or '',
+                             is_automated=is_automated,
                              is_subagent=bool(sid in children or agent_role
                                               or isinstance(source_data, dict) and 'subagent' in source_data)))
     return sessions

@@ -105,14 +105,14 @@ test ! -e ~/.gemini/config/skills/pickup && test ! -L ~/.gemini/config/skills/pi
 
 以下示例在仓库根目录执行。Windows 上请用 `python .\scripts\pickup.py`。配置别名后可简写为 `pickup`。
 
-### 第一步：查找候选（`find`）
+### 第一步：查找候选（`list`、`search`）
 
 ```bash
-# 不限项目目录，列出全机最近活跃的 6 段会话
-python3 scripts/pickup.py
+# 跨目录列出最近的 6 段会话，省略 list 也可以
+python3 scripts/pickup.py list
 
 # 用一句原话、会话标题或话题词精准定位
-python3 scripts/pickup.py "某个有辨识度的原话片段"
+python3 scripts/pickup.py search "某个有辨识度的原话片段"
 
 # 已知来源工具时缩小扫描范围
 python3 scripts/pickup.py --agent kimi
@@ -126,9 +126,11 @@ python3 scripts/pickup.py --exclude '<完整会话ID或候选UID>'
 ```
 
 - **只列候选，不盲目加载**：无线索时按文件修改时间排序；有线索时对解析后的标题、摘要、对话与保留的工具记录做文字匹配排序。
+- 无关键词的列表默认隐藏由 Codex `exec` 启动的会话，包括恢复后的多轮会话。只按模型或日期筛选时也遵循此规则。加 `--include-automated` 可列出这些会话，关键词搜索和按 ID 打开仍可找到它们。
+- 可直接用 `pickup <关键词>` 或 `pickup --query TEXT` 搜索。搜索命令名时用 `pickup --query list` 或 `pickup --query search`，搜索以短横线开头的词时用 `pickup search -- -flag`。
 - 搜索和列表会排除所有继承的调用方会话 ID，也支持用 `--exclude` 额外排除。已知父会话 ID 时，可直接用 `show` 或 `read` 打开。Claude Code 调用方可用 hook 输入的 `session_id` 设置 `CLAUDE_SESSION_ID`。 [Claude Code hooks](https://code.claude.com/docs/en/hooks#common-input-fields)
 - 关键词命中会显示来源角色、轮次和文本片段，帮助判断候选是否符合线索。`--agent` 在发现阶段就限制来源。
-- `--project` 匹配工作区路径，`--since` 匹配本地日期当天或之后修改的记录。对已有工作区路径的会话，这两个筛选可以在读取正文前缩小范围。`--model` 匹配 Codex、Antigravity、Claude Code 和 Qoder 正文里记录的模型名，包含曾切换模型的会话。
+- `--project` 匹配工作区路径，`--since` 匹配本地日期当天或之后修改的记录。对已有工作区路径的会话，这两个筛选可以在读取正文前缩小范围。`--model` 匹配 Codex、Antigravity、Claude Code 和 Qoder 正文里记录的模型名，包含曾切换模型的会话。如果 Codex rollout 没有记录模型，pickup 会使用对应 store 的 SQLite 线程记录补全模型名。
 - 标题、工作区名和对话中的原句优先。较晚的用户消息如果引用了命中的会话 ID，或复述了早期助手回复中的一段内容，就会降低排序。候选里的 `open match` 命令可打开命中轮次或工具结果片段。
 - `Scan coverage` 输出到 stderr。查看 `failed`、`discovery_failed`、`metadata_only`、`indexed_text`、`sqlite_history`、`unscanned` 和解析告警。`prefiltered` 统计预筛选已排除的文件。该计数大于零时，覆盖状态会注明预筛选跳过了这些文件的 JSON 验证。只有元数据的记录仍可用来确认标题和工作区。
 

@@ -108,11 +108,11 @@ Run from the repository root. Use `python .\scripts\pickup.py` on Windows or `pi
 ### 1. Find candidates
 
 ```bash
-# List the 6 most recently updated sessions across all agents and directories
-python3 scripts/pickup.py
+# List the 6 most recent sessions across directories (list is optional)
+python3 scripts/pickup.py list
 
 # Search by verbatim quote, title, or topic keyword
-python3 scripts/pickup.py "distinctive phrase from the session"
+python3 scripts/pickup.py search "distinctive phrase from the session"
 
 # Narrow to a specific agent when known
 python3 scripts/pickup.py --agent kimi
@@ -126,9 +126,11 @@ python3 scripts/pickup.py --exclude '<full-session-id-or-uid>'
 ```
 
 - **Discovery only — never auto-loads #1**: without a query, candidates sort by file modification time; with a query, matches in parsed titles, summaries, and dialogue outrank tool-output matches.
+- Recent lists hide Codex sessions started by `exec`, including resumed sessions. This applies when filtering by model or date. Add `--include-automated` to list them. Keyword searches and direct ID lookups include them.
+- You can also search with `pickup <query>` or `pickup --query TEXT`. Use `pickup --query list` or `pickup --query search` for literal command names and `pickup search -- -flag` for a leading dash.
 - Searches and lists exclude all inherited caller session IDs. Use `--exclude` for additional exclusions. Use `show` or `read` to open a known parent session directly. For Claude Code, a caller can supply `CLAUDE_SESSION_ID` from the hook input `session_id`. [Claude Code hooks](https://code.claude.com/docs/en/hooks#common-input-fields)
 - Keyword matches include the source role, turn and text snippet to help assess candidates. `--agent` limits sources before discovery.
-- `--project` matches workspace paths. `--since` includes records modified on or after the given local date. These filters can skip transcript reads when the relevant metadata is available. `--model` matches names recorded in Codex, Antigravity, Claude Code and Qoder transcripts, including sessions that switched models.
+- `--project` matches workspace paths. `--since` includes records modified on or after the given local date. These filters can skip transcript reads when the relevant metadata is available. `--model` matches names recorded in Codex, Antigravity, Claude Code and Qoder transcripts, including sessions that switched models. If a Codex rollout lacks model information, pickup uses the thread model from that store’s SQLite catalog.
 - Titles, workspace names and exact phrases in ordinary dialogue rank above pickup requests and tool output. A later user message ranks lower when it cites the matching assistant session or repeats a substantial part of the assistant reply. Use `open match` to read the passage.
 - `Scan coverage` goes to stderr. Check `failed`, `discovery_failed`, `metadata_only`, `indexed_text`, `sqlite_history`, `unscanned` and any decode warnings. `prefiltered` counts files ruled out for the query. When this count is positive, the coverage status says that the raw prefilter skipped JSON validation for those files. Metadata-only records can still supply titles and workspace paths.
 

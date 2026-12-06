@@ -48,10 +48,11 @@
 | **Pi** | `~/.pi/agent/sessions/` | 按最后持久化节点的父链还原当前分支，保留该路径上的早期对话 |
 | **Kimi Code** | `~/.kimi-code/sessions/` | 读取主代理和子代理已提交的消息，跳过重复回放事件 |
 | **Devin CLI** | `~/.local/share/devin/cli/sessions.db` | 只读打开 SQLite，沿当前活跃消息分支还原 |
+| **MiniMax Code** | `~/.minimax/`（兼容 `~/.mavis` 软链） | 只读查询 `v2/sqlite/runtime-state.sqlite` 的完整历史与模型，缺失时回退到 `v2/sessions/` 下的 `manifest.json` / `messages.jsonl` |
 
 Windows 上，表中以 `~` 开头的目录位于 `%USERPROFILE%` 下，例如 `%USERPROFILE%\.codex` 和 `%USERPROFILE%\.gemini\antigravity`。Pickup 也会在 `%LOCALAPPDATA%` 和 `%APPDATA%` 下查找 `Codex\sessions`、`Claude\projects`、`Antigravity\brain`、`Qoder\projects`、`Pi\agent\sessions` 和 `Kimi Code\sessions` 等目录。Devin CLI 也可使用这两个应用数据目录下的 `devin\cli\sessions.db`。
 
-Pickup 支持 `CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`QODER_CONFIG_DIR`、`QODERCN_CONFIG_DIR`、`PI_CODING_AGENT_DIR`、`PI_CODING_AGENT_SESSION_DIR` 和 `KIMI_SHARE_DIR`。客户端升级可能改变存储格式，扫描覆盖范围取决于客户端在本地保留的记录和元数据。
+Pickup 支持 `CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`QODER_CONFIG_DIR`、`QODERCN_CONFIG_DIR`、`PI_CODING_AGENT_DIR`、`PI_CODING_AGENT_SESSION_DIR`、`KIMI_SHARE_DIR` 和 `MINIMAX_HOME`。MiniMax Code 在 Windows 上默认使用 `%USERPROFILE%\.minimax`。客户端升级可能改变存储格式，扫描覆盖范围取决于客户端在本地保留的记录和元数据。
 
 ---
 
@@ -117,6 +118,7 @@ python3 scripts/pickup.py search "某个有辨识度的原话片段"
 # 已知来源工具时缩小扫描范围
 python3 scripts/pickup.py --agent kimi
 python3 scripts/pickup.py --agent devin "登录问题"
+python3 scripts/pickup.py --agent minimax --model MiniMax-M4
 python3 scripts/pickup.py --agent codex --include-subagents "审查结论"
 python3 scripts/pickup.py --project archify --since 2026-11-01 --model astra "CI 提速"
 
@@ -130,7 +132,7 @@ python3 scripts/pickup.py --exclude '<完整会话ID或候选UID>'
 - 可直接用 `pickup <关键词>` 或 `pickup --query TEXT` 搜索。搜索命令名时用 `pickup --query list` 或 `pickup --query search`，搜索以短横线开头的词时用 `pickup search -- -flag`。
 - 搜索和列表会排除所有继承的调用方会话 ID，也支持用 `--exclude` 额外排除。已知父会话 ID 时，可直接用 `show` 或 `read` 打开。Claude Code 调用方可用 hook 输入的 `session_id` 设置 `CLAUDE_SESSION_ID`。 [Claude Code hooks](https://code.claude.com/docs/en/hooks#common-input-fields)
 - 关键词命中会显示来源角色、轮次和文本片段，帮助判断候选是否符合线索。`--agent` 在发现阶段就限制来源。
-- `--project` 匹配工作区路径，`--since` 匹配本地日期当天或之后修改的记录。对已有工作区路径的会话，这两个筛选可以在读取正文前缩小范围。`--model` 匹配 Codex、Antigravity、Claude Code 和 Qoder 正文里记录的模型名，包含曾切换模型的会话。如果 Codex rollout 没有记录模型，pickup 会使用对应 store 的 SQLite 线程记录补全模型名。
+- `--project` 匹配工作区路径，`--since` 匹配本地日期当天或之后修改的记录。对已有工作区路径的会话，这两个筛选可以在读取正文前缩小范围。`--model` 匹配 Codex、Antigravity、Claude Code、Qoder 和 MiniMax Code 正文里记录的模型名，包含曾切换模型的会话。如果 Codex rollout 没有记录模型，pickup 会使用对应 store 的 SQLite 线程记录补全模型名。MiniMax Code 从 token usage 表读取模型，并以列元数据为准。
 - 标题、工作区名和对话中的原句优先。较晚的用户消息如果引用了命中的会话 ID，或复述了早期助手回复中的一段内容，就会降低排序。候选里的 `open match` 命令可打开命中轮次或工具结果片段。
 - `Scan coverage` 输出到 stderr。查看 `failed`、`discovery_failed`、`metadata_only`、`indexed_text`、`sqlite_history`、`unscanned` 和解析告警。`prefiltered` 统计预筛选已排除的文件。该计数大于零时，覆盖状态会注明预筛选跳过了这些文件的 JSON 验证。只有元数据的记录仍可用来确认标题和工作区。
 
@@ -146,7 +148,7 @@ python3 scripts/pickup.py show 'codex://threads/<完整会话ID>'
 
 输出包含用户提问大纲、最近几轮的缩略对话、简短的工具调用摘要与可用的错误或后台任务日志。如果多个文件记录了同一个会话 ID，使用候选或错误提示里带有 `@` 后缀的记录 UID 打开对应文件。
 
-本机有记录的 Antigravity、Codex、Claude Code、Qoder 和 Kimi Code 子代理可以用 ID 直接打开。关键词搜索和最近列表默认查看主会话，加 `--include-subagents` 会同时查找子代理。Kimi Code 子代理的 UID 包含父会话 ID，例如 `kimi:<session-id>/agent-0`。
+本机有记录的 Antigravity、Codex、Claude Code、Qoder、Kimi Code 和 MiniMax Code 子代理可以用 ID 直接打开。关键词搜索和最近列表默认查看主会话，加 `--include-subagents` 会同时查找子代理。Kimi Code 子代理的 UID 包含父会话 ID，例如 `kimi:<session-id>/agent-0`。MiniMax Code 的 `worker` / `verifier` 等任务会话使用完整 `mvs_...` ID，也可用 `minimax:<id>` 直接打开。
 
 ### 第三步：按需深读或全文通读（`read`）
 
@@ -180,7 +182,9 @@ python3 scripts/pickup.py export '<uid>' --turns 8-10 --turns 15 --output ~/Down
 python3 scripts/pickup.py export '<uid>' --format raw --output ~/Downloads/session.jsonl
 ```
 
-Markdown 导出包含完整的解码对话和工具摘要，可加 `--with-tools` 保存工具输出片段。原始导出复制所选记录的字节，请沿用源文件扩展名，压缩记录用 `.jsonl.zst`。Kimi Code 导出所选代理的 wire 日志，Devin CLI 导出所选会话的消息节点和当前分支指针。导出需要填写一个新文件路径。
+Markdown 导出包含完整的解码对话和工具摘要，可加 `--with-tools` 保存工具输出片段。原始导出复制所选记录的字节，请沿用源文件扩展名，压缩记录用 `.jsonl.zst`。Kimi Code 导出所选代理的 wire 日志，Devin CLI 导出所选会话的消息节点和当前分支指针。MiniMax Code 的原始导出为会话级 JSONL，包含会话头及按 ID 排序的数据库消息行；文件回退时复制原始 `messages.jsonl`。导出需要填写一个新文件路径。
+
+MiniMax Code 优先读取 SQLite 完整历史，因此 `messages.jsonl` 压缩后仍能找回早期轮次。文件回退会按 `canonicalTextRange` 提取真实用户输入，跳过内部事件、隐藏自定义消息和 runaway guard。`compactionSummary` 不是用户轮次；压缩窗口内无法恢复的早期内容仍以 SQLite 为准。
 
 缺少原始日志时，Antigravity 可从 `conversations_fts` 读取索引文本，Codex 可从 `thread_items` 读取 SQLite 保留的用户与助手消息。搜索、概览、阅读和 Markdown 导出会标明来源和保真度。SQLite 回退适配器目前读取对话轮次。数据库可能也保留工具记录，例如 Codex 的命令执行条目。原始导出需要会话日志。Antigravity CLI 的二进制步骤库不在支持范围内。
 

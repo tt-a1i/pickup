@@ -10,6 +10,7 @@ Supports local stores on macOS, Linux, and Windows (read-only, zero index DB, ze
   - Pi          (~/.pi/agent/sessions)
   - Kimi Code   (~/.kimi-code/sessions)
   - Devin CLI   (~/.local/share/devin/cli/sessions.db)
+  - MiniMax Code (~/.minimax)
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 import pickup_extra
+import pickup_minimax
 import pickup_pi
 import pickup_paging
 from pickup_scan import QueryPrefilter, ScanReport, ZstdReader, jsonl_byte_lines, zstd_command, zstd_library
@@ -236,7 +238,7 @@ def caller_session_ids() -> set[str]:
     # Claude supplies the local ID to hooks as session_id. A caller can pass
     # it through CLAUDE_SESSION_ID. Remote control IDs identify web sessions.
     keys = ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_SESSION_ID",
-            "KIMI_SESSION_ID", "DEVIN_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID")
+            "KIMI_SESSION_ID", "DEVIN_SESSION_ID", "MINIMAX_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID")
     return {os.environ[k] for k in keys if os.environ.get(k)}
 
 
@@ -1119,7 +1121,7 @@ def parse_pi_turns(meta: SessionMeta) -> tuple[list[Turn], list[str]]:
 # Unified discovery, parsing, matching, and rendering
 # ---------------------------------------------------------------------------
 
-AGENTS = ("antigravity", "codex", "claude", "qoder", "pi", "kimi", "devin")
+AGENTS = ("antigravity", "codex", "claude", "qoder", "pi", "kimi", "devin", "minimax")
 
 
 def project_roots(env, profile, appdata):
@@ -1137,6 +1139,13 @@ def kimi_roots():
         bases.extend(path for path in sorted(root.glob(".kimi*")) if path.is_dir())
         bases.extend(root / name for name in ("Kimi Code", "kimi-code", "kimi"))
     return [base / "sessions" for base in dict.fromkeys(bases)]
+
+
+def minimax_roots():
+    override = configured_directory("MINIMAX_HOME")
+    if override is not None:
+        return [override]
+    return list(unique_paths([HOME / ".minimax", HOME / ".mavis"]))
 
 
 def devin_databases():
@@ -1188,6 +1197,16 @@ def discover_all(agents=None, report=None, *, include_subagents=False, batch_ind
         if agent == "kimi":
             return [row for root in source_paths(kimi_roots())
                     for row in pickup_extra.discover_kimi(root, on_error=diagnostic, include_subagents=include_subagents)]
+        if agent == "minimax":
+            return [SessionMeta(uid=f"minimax:{data['raw_id']}", agent=agent,
+                                raw_id=data["raw_id"], path=pathlib.Path(data["path"]),
+                                mtime=data["mtime"], cwd=data["cwd"], title=data["title"],
+                                is_subagent=data.get("is_subagent", False),
+                                stored_model=data.get("stored_model", ""),
+                                metadata_only=data.get("metadata_only", False))
+                    for root in source_paths(minimax_roots())
+                    for data in pickup_minimax.discover_minimax(
+                        root, on_error=diagnostic, include_subagents=include_subagents)]
         if agent == "devin":
             return [row for db in source_paths(devin_databases())
                     for row in pickup_extra.discover_devin(db, on_error=diagnostic)]
@@ -1282,6 +1301,13 @@ def _parse_session(meta: SessionMeta, use_full: bool = True, *, search_only=Fals
             if role == "assistant":
                 turns[-1].assistant_texts.append(text)
         return turns, []
+    if meta.agent == "minimax":
+        def decode_warning(agent, reason):
+            meta.parse_warnings += 1
+        records = pickup_minimax.parse_minimax(meta.path, on_error=decode_warning)
+        if meta.stored_model:
+            meta.models.add(meta.stored_model)
+        return [Turn(index=i, **record) for i, record in enumerate(records, 1)], []
     if meta.agent in ("kimi", "devin"):
         parser = pickup_extra.parse_kimi if meta.agent == "kimi" else pickup_extra.parse_devin
         def decode_warning(agent, reason):
@@ -1929,6 +1955,8 @@ def export_session(meta, destination, output_format, with_tools, turn_ranges, *,
             temporary = pathlib.Path(stream.name)
             if output_format == "markdown":
                 stream.write(f"{heading}\n\n{content}\n".encode("utf-8"))
+            elif meta.agent == "minimax":
+                pickup_minimax.export_minimax_records(meta.path, stream)
             elif meta.agent == "devin":
                 pickup_extra.export_devin_records(meta.path, stream)
             else:
@@ -1952,7 +1980,7 @@ def export_cli(argv):
     parser.add_argument("session_id", help="Session UID, full ID or session link")
     parser.add_argument("--output", "-o", type=pathlib.Path, required=True, help="Path to a new file")
     parser.add_argument("--format", choices=("markdown", "raw"), default="markdown",
-                        help="Markdown dialogue or raw source bytes (Devin: session-scoped JSONL)")
+                        help="Markdown dialogue or raw source bytes (Devin/MiniMax: session-scoped JSONL)")
     parser.add_argument("--with-tools", action="store_true", help="Include tool output snippets in Markdown")
     parser.add_argument("--turns", action="append", default=[], help="Export these turns as Markdown, e.g. 8-20; repeatable")
     parser.add_argument("--all-branches", action="store_true", help="Include Qoder's off-branch turns in Markdown")
@@ -2097,8 +2125,8 @@ def main() -> int:
     parser.add_argument("--agent", choices=AGENTS, help="Discover and search only this source")
     parser.add_argument("--project", metavar="PATH_TEXT", help="Only search workspaces whose paths contain this text")
     parser.add_argument("--since", metavar="YYYY-MM-DD", help="Only search records modified on or after this local date")
-    parser.add_argument("--model", metavar="NAME_TEXT", help="Match recorded model names for Codex, Antigravity, Claude Code, or Qoder")
-    parser.add_argument("--include-subagents", action="store_true", help="Include local Antigravity, Codex, Claude Code, Qoder, and Kimi Code subagents")
+    parser.add_argument("--model", metavar="NAME_TEXT", help="Match recorded model names for Codex, Antigravity, Claude Code, Qoder, or MiniMax Code")
+    parser.add_argument("--include-subagents", action="store_true", help="Include local Antigravity, Codex, Claude Code, Qoder, Kimi Code, and MiniMax Code subagents")
     parser.add_argument("--include-automated", action="store_true", help="Include automated headless exec sessions in recent session lists")
     parser.add_argument("--exclude", action="append", default=[], metavar="ID", help="Exclude an exact full ID or UID; repeatable")
     parser.add_argument("--limit", type=int, default=6, help="Candidate count (default: 6)")
@@ -2118,11 +2146,12 @@ def main() -> int:
         parser.error("a non-empty query is required")
     prefix, _, fragment = (query or "").partition(":")
     explicit_source = prefix.lower() if prefix.lower() in AGENTS and fragment and not re.search(r"\s", fragment) else None
-    by_id = bool(explicit_source or FULL_SESSION_ID.fullmatch(query or ""))
+    by_id = bool(explicit_source or FULL_SESSION_ID.fullmatch(query or "")
+                 or re.fullmatch(r"mvs_[A-Za-z0-9_-]+", query or ""))
     selected = args.agent or explicit_source
-    model_sources = ("antigravity", "codex", "claude", "qoder")
+    model_sources = ("antigravity", "codex", "claude", "qoder", "minimax")
     if selected and model and selected not in model_sources:
-        parser.error("--model is available for Antigravity, Codex, Claude Code, and Qoder")
+        parser.error("--model is available for Antigravity, Codex, Claude Code, Qoder, and MiniMax Code")
     sources = (selected,) if selected else (model_sources if model else AGENTS)
     report = ScanReport(sources)
     metas = discover_all(sources, report=report, include_subagents=args.include_subagents or by_id,

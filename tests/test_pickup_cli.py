@@ -29,7 +29,7 @@ class CliTests(unittest.TestCase):
         self.env = dict(os.environ)
         for key in ('CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'QODER_CONFIG_DIR', 'QODERCN_CONFIG_DIR',
                     'QODERWORK_CONFIG_DIR', 'PI_CODING_AGENT_DIR', 'PI_CODING_AGENT_SESSION_DIR',
-                    'KIMI_SHARE_DIR'):
+                    'KIMI_SHARE_DIR', 'MINIMAX_HOME'):
             self.env.pop(key, None)
         self.env.update(HOME=str(self.home), USERPROFILE=str(self.home),
                         LOCALAPPDATA=str(self.home / 'AppData' / 'Local'),

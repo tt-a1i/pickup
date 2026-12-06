@@ -48,10 +48,11 @@ You explored an architecture in **Antigravity** and want **Codex** to implement 
 | **Pi** | `~/.pi/agent/sessions/` | Reconstructs active branch via last persisted parent chain, keeping earlier turns along the path |
 | **Kimi Code** | `~/.kimi-code/sessions/` | Committed main-agent and subagent messages, deduplicating replay events |
 | **Devin CLI** | `~/.local/share/devin/cli/sessions.db` | Read-only SQLite query along the active message branch |
+| **MiniMax Code** | `~/.minimax/` (also accepts the `~/.mavis` symlink) | Read-only full history and models from `v2/sqlite/runtime-state.sqlite`, with `manifest.json` / `messages.jsonl` fallback under `v2/sessions/` |
 
 On Windows, the home-relative stores above are under `%USERPROFILE%`, such as `%USERPROFILE%\.codex` and `%USERPROFILE%\.gemini\antigravity`. Pickup also checks `%LOCALAPPDATA%` and `%APPDATA%` for layouts such as `Codex\sessions`, `Claude\projects`, `Antigravity\brain`, `Qoder\projects`, `Pi\agent\sessions`, and `Kimi Code\sessions`. Devin CLI can use `devin\cli\sessions.db` under either AppData root.
 
-Pickup honors `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `QODER_CONFIG_DIR`, `QODERCN_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`, and `KIMI_SHARE_DIR`. Client updates can change storage formats. Coverage depends on the transcripts and metadata each client retains locally.
+Pickup honors `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `QODER_CONFIG_DIR`, `QODERCN_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`, `KIMI_SHARE_DIR`, and `MINIMAX_HOME`. MiniMax Code uses `%USERPROFILE%\.minimax` by default on Windows. Client updates can change storage formats. Coverage depends on the transcripts and metadata each client retains locally.
 
 ---
 
@@ -117,6 +118,7 @@ python3 scripts/pickup.py search "distinctive phrase from the session"
 # Narrow to a specific agent when known
 python3 scripts/pickup.py --agent kimi
 python3 scripts/pickup.py --agent devin "login timeout"
+python3 scripts/pickup.py --agent minimax --model MiniMax-M4
 python3 scripts/pickup.py --agent codex --include-subagents "review findings"
 python3 scripts/pickup.py --project archify --since 2026-11-01 --model astra "CI speed"
 
@@ -130,7 +132,7 @@ python3 scripts/pickup.py --exclude '<full-session-id-or-uid>'
 - You can also search with `pickup <query>` or `pickup --query TEXT`. Use `pickup --query list` or `pickup --query search` for literal command names and `pickup search -- -flag` for a leading dash.
 - Searches and lists exclude all inherited caller session IDs. Use `--exclude` for additional exclusions. Use `show` or `read` to open a known parent session directly. For Claude Code, a caller can supply `CLAUDE_SESSION_ID` from the hook input `session_id`. [Claude Code hooks](https://code.claude.com/docs/en/hooks#common-input-fields)
 - Keyword matches include the source role, turn and text snippet to help assess candidates. `--agent` limits sources before discovery.
-- `--project` matches workspace paths. `--since` includes records modified on or after the given local date. These filters can skip transcript reads when the relevant metadata is available. `--model` matches names recorded in Codex, Antigravity, Claude Code and Qoder transcripts, including sessions that switched models. If a Codex rollout lacks model information, pickup uses the thread model from that store’s SQLite catalog.
+- `--project` matches workspace paths. `--since` includes records modified on or after the given local date. These filters can skip transcript reads when the relevant metadata is available. `--model` matches names recorded in Codex, Antigravity, Claude Code, Qoder and MiniMax Code transcripts, including sessions that switched models. If a Codex rollout lacks model information, pickup uses the thread model from that store’s SQLite catalog. MiniMax Code reads models from token usage and treats column metadata as authoritative.
 - Titles, workspace names and exact phrases in ordinary dialogue rank above pickup requests and tool output. A later user message ranks lower when it cites the matching assistant session or repeats a substantial part of the assistant reply. Use `open match` to read the passage.
 - `Scan coverage` goes to stderr. Check `failed`, `discovery_failed`, `metadata_only`, `indexed_text`, `sqlite_history`, `unscanned` and any decode warnings. `prefiltered` counts files ruled out for the query. When this count is positive, the coverage status says that the raw prefilter skipped JSON validation for those files. Metadata-only records can still supply titles and workspace paths.
 
@@ -144,7 +146,7 @@ python3 scripts/pickup.py show 'codex://threads/<full-session-id>'
 
 Returns an outline of user prompts, shortened recent turns, tool call summaries, and available errors or background task logs. When several files share a session ID, use the record UID with an `@` suffix from the candidate list or ambiguity message.
 
-Open local Antigravity, Codex, Claude Code, Qoder, and Kimi Code subagents by ID. Keyword searches and recent lists default to main sessions. Add `--include-subagents` to include subagents. Kimi Code subagent UIDs include the parent session ID, as in `kimi:<session-id>/agent-0`.
+Open local Antigravity, Codex, Claude Code, Qoder, Kimi Code, and MiniMax Code subagents by ID. Keyword searches and recent lists default to main sessions. Add `--include-subagents` to include subagents. Kimi Code subagent UIDs include the parent session ID, as in `kimi:<session-id>/agent-0`. MiniMax Code `worker` / `verifier` task sessions use their full `mvs_...` ID and can also be opened as `minimax:<id>`.
 
 ### 3. Read deeper on demand (`read`)
 
@@ -178,7 +180,9 @@ python3 scripts/pickup.py export '<uid>' --turns 8-10 --turns 15 --output ~/Down
 python3 scripts/pickup.py export '<uid>' --format raw --output ~/Downloads/session.jsonl
 ```
 
-Markdown export saves the full decoded dialogue and tool summaries. Add `--with-tools` for output snippets. Raw export copies the selected file's bytes. Keep the original extension, such as `.jsonl.zst` for compressed sources. For Kimi Code, the source is the selected agent's wire log. For Devin CLI, the raw export is JSONL with the selected session's message nodes and active branch pointer. Choose a new output path.
+Markdown export saves the full decoded dialogue and tool summaries. Add `--with-tools` for output snippets. Raw export copies the selected file's bytes. Keep the original extension, such as `.jsonl.zst` for compressed sources. For Kimi Code, the source is the selected agent's wire log. For Devin CLI, the raw export is JSONL with the selected session's message nodes and active branch pointer. MiniMax Code raw export is session-scoped JSONL containing a session header and database message rows ordered by ID; the file fallback copies the original `messages.jsonl`. Choose a new output path.
+
+MiniMax Code prefers the complete SQLite history, so early turns remain available after `messages.jsonl` compaction. The file fallback extracts real user input using `canonicalTextRange` and skips internal events, hidden custom messages, and runaway guards. `compactionSummary` is not a user turn; early content outside the compacted window is only recoverable from SQLite.
 
 If the transcript is missing, Antigravity can use indexed text from `conversations_fts` and Codex can use projected user and assistant messages from `thread_items`. Search, `show`, `read`, and Markdown export label the fallback. The SQLite adapters currently surface dialogue turns. The databases may also retain tool records, such as Codex command execution entries. Raw export requires a transcript. The Antigravity CLI binary step stores are outside this support.
 

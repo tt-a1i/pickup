@@ -280,6 +280,7 @@ def discover_minimax(root, on_error=None, *, include_subagents=False):
                                   mtime=(updated_ms or created or 0) / 1000, cwd=cwd or '',
                                   title=metadata.get('title') or '',
                                   is_subagent=bool(metadata.get('parentSessionId') or kind == 'task'),
+                                  parent_id=str(metadata.get('parentSessionId') or ''),
                                   stored_model=model or '', metadata_only=not has_messages)
         except (OSError, sqlite3.Error, ValueError, TypeError):
             if on_error:

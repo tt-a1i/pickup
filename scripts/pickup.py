@@ -99,6 +99,74 @@ def workspace_path(path):
     return pathlib.PurePosixPath(path)
 
 
+def _norm_dir_key(path_text: str) -> str:
+    posix = workspace_path(path_text).as_posix()
+    if len(posix) > 1:
+        posix = posix.rstrip("/")
+    if IS_WINDOWS or sys.platform == "darwin":
+        return posix.lower()
+    return posix
+
+
+def resolve_repo_roots(repo_path: str) -> list[str]:
+    target = expand_home(pathlib.Path(repo_path))
+    if not target.exists():
+        raise ValueError(f"--repo path does not exist: {repo_path}")
+    base = target if target.is_dir() else target.parent
+    raw_roots: list[pathlib.Path] = []
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(base), "worktree", "list", "--porcelain"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                if line.startswith("worktree "):
+                    wt = line[len("worktree "):].strip()
+                    if wt:
+                        raw_roots.append(pathlib.Path(wt))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if not raw_roots:
+        raw_roots = [base]
+    keys: list[str] = []
+    for root in raw_roots:
+        for candidate in (os.path.abspath(str(root)), str(root.resolve())):
+            key = _norm_dir_key(candidate)
+            if key and key not in keys:
+                keys.append(key)
+    return keys
+
+
+def workspace_in_roots(path: str, roots: list[str]) -> bool:
+    if not path or not roots:
+        return False
+    candidates = [_norm_dir_key(path)]
+    try:
+        if os.path.exists(path):
+            real_key = _norm_dir_key(os.path.realpath(path))
+            if real_key not in candidates:
+                candidates.append(real_key)
+    except OSError:
+        pass
+    for cand in candidates:
+        for root in roots:
+            if cand == root or root == "/" or cand.startswith(root + "/"):
+                return True
+    return False
+
+
+def parse_since(value: str) -> float:
+    text = value.strip()
+    rel = re.fullmatch(r"([1-9]\d*)\s*([dhm])", text, re.IGNORECASE)
+    if rel:
+        amount, unit = int(rel[1]), rel[2].lower()
+        delta = {"d": dt.timedelta(days=amount), "h": dt.timedelta(hours=amount),
+                 "m": dt.timedelta(minutes=amount)}[unit]
+        return (dt.datetime.now() - delta).timestamp()
+    return dt.datetime.combine(dt.date.fromisoformat(text), dt.time.min).timestamp()
+
+
 def workspace_matches(path, project):
     if not path:
         return False
@@ -163,6 +231,7 @@ class SessionMeta:
     match_turn: int = 0
     models: set[str] = field(default_factory=set)
     is_subagent: bool = False
+    parent_id: str = ""
     fidelity: str = ""
     stored_model: str = ""
     match_off_branch: bool = False
@@ -170,6 +239,7 @@ class SessionMeta:
     history_path: pathlib.Path | None = field(default=None, repr=False)
     history_mtime: float | None = field(default=None, repr=False)
     is_automated: bool = False
+    subagent_matches: list[tuple[SessionMeta, str]] = field(default_factory=list, repr=False)
 
 
 SOURCE_FIDELITY = {
@@ -296,7 +366,7 @@ def antigravity_catalog(path):
             f"antigravity:{cid[:8]}", "antigravity", cid, path, mtime,
             cwd=antigravity_workspace(ws_raw), title=title or "",
             status=(status or "").replace("CASCADE_RUN_STATUS_", ""), metadata_only=True,
-            is_subagent=bool(parent_id),
+            is_subagent=bool(parent_id), parent_id=str(parent_id or ""),
         )
 
 
@@ -310,6 +380,8 @@ def discover_antigravity(on_error=None, *, on_discovery_error=None, include_suba
             for entry in antigravity_catalog(path):
                 meta = sessions.setdefault(entry.raw_id, entry)
                 meta.is_subagent |= entry.is_subagent
+                if not meta.parent_id and entry.parent_id:
+                    meta.parent_id = entry.parent_id
         except (OSError, sqlite3.Error, ValueError, TypeError):
             if on_error:
                 on_error("antigravity", "metadata unavailable; falling back to transcript files")
@@ -592,6 +664,8 @@ def codex_catalog_session(row, on_error=None):
             payload, mtime = header
             source = payload.get("source")
             row["is_subagent"] |= isinstance(source, dict) and "subagent" in source
+            if not row.get("parent_id"):
+                row["parent_id"] = pickup_extra._codex_parent_id(source)
             row["is_automated"] = (row.get("is_automated", False) or source == "exec"
                                    or payload.get("originator") == "codex_exec")
             row["cwd"] = payload.get("cwd") or row["cwd"]
@@ -626,6 +700,7 @@ def discover_codex(on_error=None, *, include_subagents=False, bases=None) -> lis
         sid = f.name.removesuffix(".zst").removesuffix(".jsonl")
         cwd = ""
         is_subagent = False
+        parent_id = ""
         is_automated = False
         try:
             resolved = f.resolve()
@@ -650,6 +725,7 @@ def discover_codex(on_error=None, *, include_subagents=False, bases=None) -> lis
                         src = p.get("source")
                         if isinstance(src, dict) and "subagent" in src:
                             is_subagent = True
+                            parent_id = pickup_extra._codex_parent_id(src)
                         if src == "exec" or p.get("originator") == "codex_exec":
                             is_automated = True
                         break
@@ -672,6 +748,7 @@ def discover_codex(on_error=None, *, include_subagents=False, bases=None) -> lis
             cwd=cwd,
             location=location,
             is_subagent=is_subagent,
+            parent_id=parent_id,
             is_automated=is_automated,
         )
         rollouts_by_path[resolved] = item
@@ -683,16 +760,20 @@ def discover_codex(on_error=None, *, include_subagents=False, bases=None) -> lis
         file_ids = {rollout_ids_by_path[path] for path in paths}
         catalog_models = {}
         automated_ids = set()
+        catalog_parents = {}
         try:
             rows = pickup_extra.discover_codex_history(
                 base / "thread_history_1.sqlite", codex_state_db(base), file_ids,
                 on_error=on_error, catalog_models=catalog_models, automated_ids=automated_ids,
+                parent_ids=catalog_parents,
             )
             for path in paths:
                 item = rollouts_by_path.get(path)
                 if item is not None:
                     item.stored_model = catalog_models.get(item.raw_id, item.stored_model)
                     item.is_automated |= item.raw_id in automated_ids
+                    if not item.parent_id and item.raw_id in catalog_parents:
+                        item.parent_id = catalog_parents[item.raw_id]
             for row in rows:
                 if row["is_subagent"] and not include_subagents:
                     continue
@@ -705,6 +786,8 @@ def discover_codex(on_error=None, *, include_subagents=False, bases=None) -> lis
                     if existing is not None and existing.raw_id == meta.raw_id:
                         existing.is_automated |= meta.is_automated
                         existing.stored_model = existing.stored_model or meta.stored_model
+                        if not existing.parent_id and meta.parent_id:
+                            existing.parent_id = meta.parent_id
                         if existing.history_path is None and meta.history_path is not None:
                             existing.history_path = meta.history_path
                             existing.history_mtime = meta.history_mtime
@@ -845,6 +928,7 @@ def discover_claude_like(agent_name: str, roots: list[pathlib.Path], *, include_
         is_subagent = f.parent == f.parent.with_name("subagents") or f.name.startswith("agent-")
         if is_subagent and not include_subagents:
             continue
+        parent_id = f.parent.parent.name if f.parent.name == "subagents" else ""
         st = f.stat()
         sid = f.stem
         out.append(
@@ -855,6 +939,7 @@ def discover_claude_like(agent_name: str, roots: list[pathlib.Path], *, include_
                 path=f,
                 mtime=st.st_mtime,
                 is_subagent=is_subagent,
+                parent_id=parent_id,
             )
         )
     return out
@@ -1202,6 +1287,7 @@ def discover_all(agents=None, report=None, *, include_subagents=False, batch_ind
                                 raw_id=data["raw_id"], path=pathlib.Path(data["path"]),
                                 mtime=data["mtime"], cwd=data["cwd"], title=data["title"],
                                 is_subagent=data.get("is_subagent", False),
+                                parent_id=data.get("parent_id", ""),
                                 stored_model=data.get("stored_model", ""),
                                 metadata_only=data.get("metadata_only", False))
                     for root in source_paths(minimax_roots())
@@ -1222,7 +1308,8 @@ def discover_all(agents=None, report=None, *, include_subagents=False, batch_ind
                 found = [SessionMeta(uid=f"{agent}:{data['raw_id']}", agent=agent,
                          raw_id=data["raw_id"], path=pathlib.Path(data["path"]),
                          mtime=data["mtime"], cwd=data["cwd"], title=data["title"],
-                         is_subagent=data.get("is_subagent", False)) for data in found]
+                         is_subagent=data.get("is_subagent", False),
+                         parent_id=data.get("parent_id", "")) for data in found]
         except (OSError, RuntimeError, sqlite3.Error, ValueError, TypeError, AttributeError):
             diagnostic(agent, "source discovery failed; this source may be incomplete")
             found = []
@@ -1389,9 +1476,51 @@ def source_may_match(meta, prefilter):
         return True  # Let the regular decoder report the source error.
 
 
+def fold_subagent_matches(results, parent_candidates):
+    for _, meta, _, _ in results:
+        meta.subagent_matches = []
+    for parent in parent_candidates.values():
+        parent.subagent_matches = []
+
+    by_key: dict[tuple[str, str], list] = {}
+    ordered: list[list] = []
+    for rank, meta, turns, notes in results:
+        key = (meta.agent, meta.raw_id)
+        if not meta.is_subagent:
+            entry = [rank, meta, turns, notes]
+            by_key[key] = entry
+            ordered.append(entry)
+
+    for rank, meta, turns, notes in results:
+        if not meta.is_subagent:
+            continue
+        parent_key = (meta.agent, meta.parent_id) if meta.parent_id else None
+        parent = parent_candidates.get(parent_key) if parent_key else None
+        if parent is None:
+            ordered.append([rank, meta, turns, notes])
+            continue
+        existing = by_key.get(parent_key)
+        if existing is not None:
+            if not any(sub.uid == meta.uid for sub, _ in parent.subagent_matches):
+                parent.subagent_matches.append((meta, meta.match_evidence))
+            if rank > existing[0]:
+                existing[0] = rank
+        else:
+            parent.match_turn = 0
+            parent.match_off_branch = False
+            parent.match_evidence = f"via subagent `{meta.uid}`: {meta.match_evidence}"
+            parent.subagent_matches.append((meta, meta.match_evidence))
+            entry = [rank, parent, [], []]
+            by_key[parent_key] = entry
+            ordered.append(entry)
+
+    return [(rank, meta, turns, notes) for rank, meta, turns, notes in ordered]
+
+
 def find_matching_sessions(all_metas: list[SessionMeta], query: str | None, limit: int = 8,
                            excluded: set[str] | None = None, report=None, *, by_id=False,
-                           project="", since=None, model="", include_automated=False) -> list[tuple[SessionMeta, list[Turn], list[str]]]:
+                           project="", repo_roots: list[str] | None = None,
+                           since=None, model="", include_automated=False) -> list[tuple[SessionMeta, list[Turn], list[str]]]:
     q = (query or "").strip()
     q_low = q.lower()
     project = project.lower()
@@ -1402,13 +1531,18 @@ def find_matching_sessions(all_metas: list[SessionMeta], query: str | None, limi
 
     # Scan candidates in mtime order
     excluded = caller_session_ids() | (excluded or set())
+    parent_candidates = {
+        (m.agent, m.raw_id): m for m in all_metas
+        if not m.is_subagent and not is_excluded(m, excluded)
+    }
     identity_matches = {id(m) for m in matching_ids(all_metas, q)} if by_id else set()
     for meta in all_metas:
         max_mtime = max(meta.mtime, meta.history_mtime) if meta.history_mtime is not None else meta.mtime
         if (is_excluded(meta, excluded)
                 or (not q and not by_id and not include_automated and meta.is_automated)
                 or (since is not None and max_mtime < since)
-                or (project and meta.cwd and not workspace_matches(meta.cwd, project))):
+                or (project and meta.cwd and not workspace_matches(meta.cwd, project))
+                or (repo_roots and meta.cwd and not workspace_in_roots(meta.cwd, repo_roots))):
             if report:
                 report.excluded(meta.agent)
             continue
@@ -1420,6 +1554,7 @@ def find_matching_sessions(all_metas: list[SessionMeta], query: str | None, limi
             report.attempted(meta.agent, meta.uid)
         meta.match_turn = 0
         meta.match_off_branch = False
+        meta.subagent_matches = []
         if meta.metadata_only:
             turns, notes = [], []
             if report:
@@ -1445,6 +1580,8 @@ def find_matching_sessions(all_metas: list[SessionMeta], query: str | None, limi
             continue
         if project and not workspace_matches(meta.cwd, project):
             continue
+        if repo_roots and not workspace_in_roots(meta.cwd, repo_roots):
+            continue
         if model and not any(model in name.lower() for name in meta.models):
             continue
         if not q or by_id:
@@ -1458,6 +1595,7 @@ def find_matching_sessions(all_metas: list[SessionMeta], query: str | None, limi
 
     if q and not by_id:
         results = rank_reposted_matches(results, q_low)
+        results = fold_subagent_matches(results, parent_candidates)
     results.sort(key=lambda x: (x[0], x[1].mtime), reverse=True)
     return [(m, t, n) for _, m, t, n in results[:limit]]
 
@@ -1649,6 +1787,19 @@ def format_last_prompt(turns: list[Turn], agent: str) -> str:
     return ""
 
 
+def _open_match_command(meta: SessionMeta, query: str | None) -> str:
+    if not meta.match_turn:
+        return ""
+    tool_hit = meta.match_evidence.startswith(("tool output,", "tool summary,", "error,"))
+    selector = ["--turns", str(meta.match_turn)]
+    if tool_hit and query:
+        selector = ["--grep=" + query] if query.startswith("-") else ["--grep", query]
+    if meta.match_off_branch and not tool_hit:
+        selector.append("--all-branches")
+    prefix = script_command() if IS_WINDOWS else ["pickup"]
+    return pickup_paging.format_command([*prefix, "read", meta.uid, *selector])
+
+
 def render_candidates_table(items: list[tuple[SessionMeta, list[Turn], list[str]]], query: str | None) -> str:
     lines = ["## Recent / Matching Sessions (Global across all agents)"]
     for idx, (m, turns, _) in enumerate(items, 1):
@@ -1659,25 +1810,34 @@ def render_candidates_table(items: list[tuple[SessionMeta, list[Turn], list[str]
         kind = " | subagent" if m.is_subagent else ""
         models = f" | models={', '.join(sorted(m.models))}" if m.models else ""
         record = f"\n   record: {m.path.name}" if m.record_variant else ""
-        details = ("metadata only | transcript unavailable" if m.metadata_only else
-                   f"turns={sum(not turn.inherited_prompt for turn in turns)}")
+        if m.metadata_only:
+            details = "metadata only | transcript unavailable"
+        elif not turns and m.subagent_matches:
+            details = f"matched in {len(m.subagent_matches)} subagent(s)"
+        else:
+            details = f"turns={sum(not turn.inherited_prompt for turn in turns)}"
         if m.fidelity:
             details += f" | {SOURCE_FIDELITY[m.fidelity]}"
         open_match = ""
-        if m.match_turn:
-            tool_hit = m.match_evidence.startswith(("tool output,", "tool summary,", "error,"))
-            selector = ["--turns", str(m.match_turn)]
-            if tool_hit and query:
-                selector = ["--grep=" + query] if query.startswith("-") else ["--grep", query]
-            if m.match_off_branch and not tool_hit:
-                selector.append("--all-branches")
-            prefix = script_command() if IS_WINDOWS else ["pickup"]
-            command = pickup_paging.format_command([*prefix, "read", m.uid, *selector])
-            open_match = f"\n   open match: {command}"
+        cmd = _open_match_command(m, query)
+        if cmd:
+            open_match = f"\n   open match: {cmd}"
+        elif m.subagent_matches and not turns:
+            sub_cmd = _open_match_command(m.subagent_matches[0][0], query)
+            if sub_cmd:
+                open_match = f"\n   open match: {sub_cmd}"
+        sub_lines = ""
+        extra_subs = m.subagent_matches[1:] if (m.subagent_matches and not turns) else m.subagent_matches
+        for sub, evidence in extra_subs[:3]:
+            sub_cmd = _open_match_command(sub, query)
+            tail = f" | open: {sub_cmd}" if sub_cmd else ""
+            sub_lines += f"\n   subagent match (`{sub.uid}`): {evidence}{tail}"
+        if len(extra_subs) > 3:
+            sub_lines += f"\n   (+{len(extra_subs) - 3} more matching subagent(s))"
         updated = fmt_ts(m.mtime) if m.mtime else "unknown date"
         lines.append(
             f"{idx}. `{m.uid}` | {m.agent}{kind} | {updated} | {details} | {label} | cwd=`{m.cwd or '-'}`{source}{models}\n"
-            f"{last_prompt}   match: {m.match_evidence}{open_match}{record}"
+            f"{last_prompt}   match: {m.match_evidence}{open_match}{sub_lines}{record}"
         )
     return "\n".join(lines)
 
@@ -1774,7 +1934,7 @@ class NoTurnsInRange(ValueError):
     pass
 
 
-def select_turns(turns, turn_range, *, require_full_range=False):
+def select_turns(turns, turn_range, *, require_full_range=False, context=0):
     start, end = turn_bounds(turn_range)
     selected = [turn for turn in turns if start <= turn.index <= end]
     if not selected:
@@ -1782,6 +1942,10 @@ def select_turns(turns, turn_range, *, require_full_range=False):
     last_index = max(turn.index for turn in turns)
     if require_full_range and end > last_index:
         raise ValueError(f"Requested range ({turn_range}) exceeds the last turn ({last_index})")
+    if context > 0:
+        win_start = max(1, start - context)
+        win_end = end + context
+        return [turn for turn in turns if win_start <= turn.index <= win_end]
     return selected
 
 
@@ -1807,6 +1971,7 @@ def render_read_turns(
     notes: list[str] | None = None,
     *,
     all_branches=False,
+    context: int = 0,
 ) -> str:
     """Build a decoded view; CLI pagination enforces the output budget."""
     out: list[str] = [f"# Session `{meta.uid}` ({meta.agent}) — {meta.title or meta.cwd or meta.raw_id}"]
@@ -1819,16 +1984,40 @@ def render_read_turns(
     if grep_kw:
         kw_low = grep_kw.lower()
         hits = 0
-        out.append(f"Search keyword: `{grep_kw}`\n")
+        ctx_suffix = f" (±{context} turns context)" if context > 0 else ""
+        out.append(f"Search keyword: `{grep_kw}`{ctx_suffix}\n")
         for note in notes or []:
             if kw_low in note.lower():
                 hits += 1
                 out.append(f"**Session Note**: {match_excerpt(note, grep_kw)}")
-        for t in turns:
+        hit_indices: list[int] = []
+        for idx, t in enumerate(turns):
             prompt = "" if t.inherited_prompt else t.user_text
             hay_parts = [prompt, *t.assistant_texts, *t.tool_summaries, *t.tool_outputs, *t.errors]
             if any(kw_low in p.lower() for p in hay_parts):
-                hits += 1
+                hit_indices.append(idx)
+        hits += len(hit_indices)
+        if hit_indices:
+            hit_set = set(hit_indices)
+            if context > 0:
+                visible: set[int] = set()
+                for idx in hit_indices:
+                    visible.update(range(max(0, idx - context), min(len(turns), idx + context + 1)))
+                ordered_indices = sorted(visible)
+            else:
+                ordered_indices = hit_indices
+            prev_idx = None
+            for idx in ordered_indices:
+                if prev_idx is not None and idx > prev_idx + 1 and context > 0:
+                    out.append("\n---\n")
+                prev_idx = idx
+                t = turns[idx]
+                if idx not in hit_set:
+                    out.append(f"{turn_heading(t)} [context]")
+                    out.append(f"**User**: {one_line(t.user_text, 400)}")
+                    if t.assistant_texts:
+                        out.append(f"**Assistant**: {one_line(' '.join(t.assistant_texts), 500)}")
+                    continue
                 out.append(turn_heading(t))
                 out.append(f"**User**: {match_excerpt(t.user_text, grep_kw) if kw_low in t.user_text.lower() else one_line(t.user_text, 300)}")
                 matching_tools = [s for s in t.tool_summaries if kw_low in s.lower()]
@@ -1851,7 +2040,9 @@ def render_read_turns(
     if notes:
         out.append("\n## Session Notes\n" + "\n".join(f"- {note}" for note in notes))
 
-    selected = select_turns(turns, turn_range) if turn_range and not read_all else turns
+    selected = select_turns(turns, turn_range, context=context) if turn_range and not read_all else turns
+    if turn_range and not read_all and context > 0:
+        out.append(f"- turn_window: `{turn_range}` (±{context} context)")
 
     for t in selected:
         block_lines = ["\n" + turn_heading(t)]
@@ -2023,6 +2214,7 @@ def main() -> int:
             group.add_argument("--all", action="store_true", default=None, help="Read decoded dialogue from the beginning, paginated; not raw-log export")
             group.add_argument("--turns", help="Positive turn number or inclusive range, e.g. 8-20")
             group.add_argument("--grep", help="Search dialogue, tool excerpts and notes, including Qoder's off-branch turns")
+            parser.add_argument("--context", type=int, default=None, help="Include N surrounding turns around --turns or --grep matches")
             parser.add_argument("--with-tools", action="store_true", default=None, help="Include retained tool-output snippets")
         args = parser.parse_args(argv[1:])
         try:
@@ -2044,6 +2236,8 @@ def main() -> int:
             else:
                 options = {"all": bool(args.all), "turns": args.turns, "grep": args.grep,
                            "with_tools": bool(args.with_tools)}
+                if args.context is not None:
+                    options["context"] = args.context
             if args.all_branches:
                 options["all_branches"] = True
             all_branches = options.get("all_branches", False)
@@ -2054,13 +2248,21 @@ def main() -> int:
                 if keys != {"tail"} or type(options["tail"]) is not int or options["tail"] < 1:
                     raise ValueError("Invalid overview options; --tail must be positive")
             else:
-                if keys != {"all", "turns", "grep", "with_tools"} or any(type(options[k]) is not bool for k in ("all", "with_tools")):
+                if not ({"all", "turns", "grep", "with_tools"} <= keys <= {"all", "turns", "grep", "with_tools", "context"}):
+                    raise ValueError("Invalid dialogue view options")
+                if any(type(options[k]) is not bool for k in ("all", "with_tools")):
                     raise ValueError("Invalid dialogue view options")
                 for key in ("turns", "grep"):
                     if options[key] is not None and not isinstance(options[key], str):
                         raise ValueError("Invalid dialogue view options")
                 if sum(bool(options[k]) for k in ("all", "turns", "grep")) > 1:
                     raise ValueError("Choose only one of --all, --turns, or --grep")
+                context = options.get("context", 0)
+                if "context" in options:
+                    if type(context) is not int or context < 0:
+                        raise ValueError("--context must be a non-negative integer")
+                    if not options["turns"] and not options["grep"]:
+                        raise ValueError("--context requires --turns or --grep")
                 turn_range = options["turns"]
                 if turn_range is not None:
                     turn_bounds(turn_range)
@@ -2079,13 +2281,16 @@ def main() -> int:
                 try:
                     content = render_read_turns(meta, turns, options["turns"], not options["turns"] and not options["grep"],
                                                 options["grep"], options["with_tools"], args.max_chars,
-                                                notes=notes, all_branches=all_branches)
+                                                notes=notes, all_branches=all_branches,
+                                                context=options.get("context", 0))
                 except NoTurnsInRange as error:
                     if state:
                         if not turns and not notes:
                             raise ValueError("Session changed since the previous page and now has no readable decoded content") from None
+                        reset_opts = {**options, "turns": None}
+                        reset_opts.pop("context", None)
                         notice = pickup_paging.changed_session_error(
-                            state, selection, prefix, args.max_chars, args.max_bytes, options={**options, "turns": None})
+                            state, selection, prefix, args.max_chars, args.max_bytes, options=reset_opts)
                         raise ValueError(f"{error}\n{notice}") from None
                     raise
             if meta.parse_warnings:
@@ -2124,9 +2329,10 @@ def main() -> int:
     parser.add_argument("--query", dest="query_opt", metavar="TEXT", help="Supply the query as one argument")
     parser.add_argument("--agent", choices=AGENTS, help="Discover and search only this source")
     parser.add_argument("--project", metavar="PATH_TEXT", help="Only search workspaces whose paths contain this text")
-    parser.add_argument("--since", metavar="YYYY-MM-DD", help="Only search records modified on or after this local date")
+    parser.add_argument("--repo", metavar="DIR", help="Only search sessions in this Git repo and all its linked worktrees (or this directory if not a Git repo)")
+    parser.add_argument("--since", metavar="DATE|AGE", help="Only search records modified on or after YYYY-MM-DD or a relative age like 7d, 24h, or 30m")
     parser.add_argument("--model", metavar="NAME_TEXT", help="Match recorded model names for Codex, Antigravity, Claude Code, Qoder, or MiniMax Code")
-    parser.add_argument("--include-subagents", action="store_true", help="Include local Antigravity, Codex, Claude Code, Qoder, Kimi Code, and MiniMax Code subagents")
+    parser.add_argument("--include-subagents", action="store_true", help="Include local Antigravity, Codex, Claude Code, Qoder, Kimi Code, and MiniMax Code subagents (folded under parents in keyword search)")
     parser.add_argument("--include-automated", action="store_true", help="Include automated headless exec sessions in recent session lists")
     parser.add_argument("--exclude", action="append", default=[], metavar="ID", help="Exclude an exact full ID or UID; repeatable")
     parser.add_argument("--limit", type=int, default=6, help="Candidate count (default: 6)")
@@ -2135,9 +2341,13 @@ def main() -> int:
         parser.error("--limit must be positive")
     model = (args.model or "").strip()
     try:
-        since = dt.datetime.combine(dt.date.fromisoformat(args.since), dt.time.min).timestamp() if args.since else None
+        repo_roots = resolve_repo_roots(args.repo) if args.repo else None
+    except ValueError as error:
+        parser.error(str(error))
+    try:
+        since = parse_since(args.since) if args.since else None
     except (ValueError, OSError, OverflowError):
-        parser.error("--since must be a local date in YYYY-MM-DD format")
+        parser.error("--since must be YYYY-MM-DD or a relative age like 7d, 24h, or 30m")
     positional = getattr(args, "query", [])
     if args.query_opt is not None and positional:
         parser.error("choose either a positional query or --query TEXT")
@@ -2157,8 +2367,8 @@ def main() -> int:
     metas = discover_all(sources, report=report, include_subagents=args.include_subagents or by_id,
                          batch_indexed_text=bool(query and not by_id))
     matches = find_matching_sessions(metas, query, args.limit, set(args.exclude), report=report, by_id=by_id,
-                                     project=(args.project or "").strip(), since=since, model=model,
-                                     include_automated=args.include_automated)
+                                     project=(args.project or "").strip(), repo_roots=repo_roots,
+                                     since=since, model=model, include_automated=args.include_automated)
     status = report.coverage_label(report.finish())
     if not matches:
         print(f"Scan coverage: {status}.")

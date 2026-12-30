@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -1435,6 +1436,132 @@ class CliTests(unittest.TestCase):
         self.assertEqual(listed.returncode, 0, listed.stderr)
         self.assertIn('last prompt: 请帮我排查线上慢查询', listed.stdout)
         self.assertNotIn('<task-notification>', listed.stdout)
+
+    def test_repo_filter_aggregates_linked_git_worktrees_and_excludes_siblings(self):
+        main_repo = self.home / 'repos' / 'alpha'
+        wt_repo = self.home / 'worktrees' / 'alpha-wt1'
+        sibling = self.home / 'repos' / 'alpha-other'
+        main_repo.mkdir(parents=True)
+        wt_repo.parent.mkdir(parents=True)
+        sibling.mkdir(parents=True)
+        git_env = {**os.environ, 'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 't@example.com',
+                   'GIT_COMMITTER_NAME': 'Test', 'GIT_COMMITTER_EMAIL': 't@example.com'}
+        subprocess.run(['git', 'init', '-q', str(main_repo)], check=True, env=git_env)
+        (main_repo / 'README.md').write_text('hi\n', encoding='utf-8')
+        subprocess.run(['git', '-C', str(main_repo), 'add', 'README.md'], check=True, env=git_env)
+        subprocess.run(['git', '-C', str(main_repo), 'commit', '-q', '-m', 'init'], check=True, env=git_env)
+        subprocess.run(['git', '-C', str(main_repo), 'worktree', 'add', '-q', '-b', 'wt1', str(wt_repo)],
+                       check=True, env=git_env)
+
+        sub_dir = wt_repo / 'nested'
+        sub_dir.mkdir()
+        self.path.unlink(missing_ok=True)
+        for sid, cwd, marker in (
+            ('11111111-1111-1111-1111-111111111111', str(main_repo), 'shared-repo-token'),
+            ('22222222-2222-2222-2222-222222222222', str(sub_dir), 'shared-repo-token'),
+            ('33333333-3333-3333-3333-333333333333', str(sibling), 'shared-repo-token'),
+        ):
+            p = self.path.parent / f'{sid}.jsonl'
+            p.write_text('\n'.join(json.dumps(r) for r in (
+                {'type': 'session_meta', 'payload': {'id': sid, 'cwd': cwd}},
+                self.message('user', marker),
+            )) + '\n', encoding='utf-8')
+
+        found = self.run_cli('search', '--agent', 'codex', '--repo', str(main_repo), 'shared-repo-token')
+        self.assertEqual(found.returncode, 0, found.stderr)
+        self.assertIn('codex:11111111', found.stdout)
+        self.assertIn('codex:22222222', found.stdout)
+        self.assertNotIn('codex:33333333', found.stdout)
+        missing = self.run_cli('search', '--repo', str(self.home / 'does-not-exist'), 'shared-repo-token')
+        self.assertEqual(missing.returncode, 2)
+
+    def test_read_context_window_for_turns_and_grep_with_cursor(self):
+        rows = []
+        for idx in range(1, 7):
+            rows.append(self.message('user', f'prompt turn {idx}' + (' needle-hit' if idx == 4 else '')))
+            rows.append(self.message('assistant', f'reply turn {idx}' + (' extra ' * 45)))
+        self.write(rows)
+        window = self.run_cli('read', self.sid, '--turns', '4', '--context', '1')
+        self.assertEqual(window.returncode, 0, window.stderr)
+        self.assertIn('### Turn 3', window.stdout)
+        self.assertIn('### Turn 4', window.stdout)
+        self.assertIn('### Turn 5', window.stdout)
+        self.assertNotIn('### Turn 2', window.stdout)
+        self.assertNotIn('### Turn 6', window.stdout)
+
+        grepped = self.run_cli('read', self.sid, '--grep', 'needle-hit', '--context', '1')
+        self.assertEqual(grepped.returncode, 0, grepped.stderr)
+        self.assertIn('### Turn 3', grepped.stdout)
+        self.assertIn('[context]', grepped.stdout)
+        self.assertIn('### Turn 4', grepped.stdout)
+        self.assertIn('### Turn 5', grepped.stdout)
+        self.assertNotIn('### Turn 1', grepped.stdout)
+
+        # Pagination cursor preserves --context cleanly
+        paged = self.run_cli('read', self.sid, '--turns', '4', '--context', '1', '--max-bytes', '900')
+        self.assertEqual(paged.returncode, 0, paged.stderr)
+        self.assertIn('complete=no', paged.stdout)
+        cursor_match = re.search(r'--cursor\s+(\S+)', paged.stdout)
+        self.assertIsNotNone(cursor_match, paged.stdout)
+        cont = self.run_cli('read', self.sid, '--cursor', cursor_match[1])
+        self.assertEqual(cont.returncode, 0, cont.stderr)
+        self.assertIn('### Turn 5', cont.stdout)
+        self.assertIn('complete=yes', cont.stdout)
+
+        # Invalid uses of --context are rejected cleanly
+        self.assertEqual(self.run_cli('read', self.sid, '--context', '1').returncode, 2)
+        self.assertEqual(self.run_cli('read', self.sid, '--turns', '4', '--context', '-1').returncode, 2)
+
+    def test_subagent_hits_fold_under_parent_session_in_keyword_search(self):
+        parent_id = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+        child_id = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
+        self.path.unlink(missing_ok=True)
+        parent_path = self.path.parent / f'{parent_id}.jsonl'
+        child_path = self.path.parent / f'{child_id}.jsonl'
+        parent_path.write_text('\n'.join(json.dumps(r) for r in (
+            {'type': 'session_meta', 'payload': {'id': parent_id, 'cwd': '/proj'}},
+            self.message('user', 'coordinate overall shared-arch-keyword'),
+            self.message('assistant', 'delegating deep dive'),
+        )) + '\n', encoding='utf-8')
+        child_path.write_text('\n'.join(json.dumps(r) for r in (
+            {'type': 'session_meta', 'payload': {
+                'id': child_id, 'cwd': '/proj',
+                'source': {'subagent': {'thread_spawn': {'parent_thread_id': parent_id}}},
+            }},
+            self.message('user', 'check deadlock'),
+            self.message('assistant', 'confirmed unique-subagent-decision and shared-arch-keyword in worker'),
+        )) + '\n', encoding='utf-8')
+
+        found = self.run_cli('search', '--agent', 'codex', '--include-subagents', 'unique-subagent-decision')
+        self.assertEqual(found.returncode, 0, found.stderr)
+        # Folded under parent session instead of emitting a separate top-level subagent row
+        self.assertIn('codex:aaaaaaaa', found.stdout)
+        self.assertIn('via subagent `codex:bbbbbbbb`', found.stdout)
+        self.assertIn('open match: pickup read codex:bbbbbbbb --turns 1', found.stdout)
+        self.assertNotIn('| subagent |', found.stdout)
+
+        # When both parent and subagent match, keep 1 parent entry with subagent line attached
+        both = self.run_cli('search', '--agent', 'codex', '--include-subagents', 'shared-arch-keyword')
+        self.assertEqual(both.returncode, 0, both.stderr)
+        self.assertIn('codex:aaaaaaaa', both.stdout)
+        self.assertIn('subagent match (`codex:bbbbbbbb`)', both.stdout)
+        self.assertNotIn('\n2. ', both.stdout)
+
+    def test_relative_since_ages_filter_recent_and_old_sessions(self):
+        old_path = self.path.with_name('old.jsonl')
+        old_path.write_text('\n'.join(json.dumps(r) for r in (
+            {'type': 'session_meta', 'payload': {'id': 'old-session', 'cwd': '/proj'}},
+            self.message('user', 'relative-since-marker'),
+        )) + '\n', encoding='utf-8')
+        old_ts = time.time() - 10 * 86400
+        os.utime(old_path, (old_ts, old_ts))
+        self.write([self.message('user', 'relative-since-marker')])
+
+        recent_only = self.run_cli('search', '--agent', 'codex', '--since', '7d', 'relative-since-marker')
+        self.assertEqual(recent_only.returncode, 0, recent_only.stderr)
+        self.assertIn(f'codex:{self.sid[-8:]}', recent_only.stdout)
+        self.assertNotIn('old-session', recent_only.stdout)
+        self.assertEqual(self.run_cli('search', '--since', 'bad-age', 'relative-since-marker').returncode, 2)
 
 
 if __name__ == '__main__':

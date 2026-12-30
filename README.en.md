@@ -132,7 +132,7 @@ python3 scripts/pickup.py --exclude '<full-session-id-or-uid>'
 - You can also search with `pickup <query>` or `pickup --query TEXT`. Use `pickup --query list` or `pickup --query search` for literal command names and `pickup search -- -flag` for a leading dash.
 - Searches and lists exclude all inherited caller session IDs. Use `--exclude` for additional exclusions. Use `show` or `read` to open a known parent session directly. For Claude Code, a caller can supply `CLAUDE_SESSION_ID` from the hook input `session_id`. [Claude Code hooks](https://code.claude.com/docs/en/hooks#common-input-fields)
 - Keyword matches include the source role, turn and text snippet to help assess candidates. `--agent` limits sources before discovery.
-- `--project` matches workspace paths. `--since` includes records modified on or after the given local date. These filters can skip transcript reads when the relevant metadata is available. `--model` matches names recorded in Codex, Antigravity, Claude Code, Qoder and MiniMax Code transcripts, including sessions that switched models. If a Codex rollout lacks model information, pickup uses the thread model from that store’s SQLite catalog. MiniMax Code reads models from token usage and treats column metadata as authoritative.
+- `--repo <dir>` matches a Git repository and all of its linked worktrees (or the directory and its subdirectories outside Git). `--project` matches workspace path substrings. `--since` accepts a local `YYYY-MM-DD` date or a relative age such as `7d`, `24h`, or `30m`. These filters can skip transcript reads when metadata is available. `--model` matches names recorded in Codex, Antigravity, Claude Code, Qoder and MiniMax Code transcripts, including sessions that switched models. If a Codex rollout lacks model information, pickup uses the thread model from that store’s SQLite catalog. MiniMax Code reads models from token usage and treats column metadata as authoritative.
 - Titles, workspace names and exact phrases in ordinary dialogue rank above pickup requests and tool output. A later user message ranks lower when it cites the matching assistant session or repeats a substantial part of the assistant reply. Use `open match` to read the passage.
 - `Scan coverage` goes to stderr. Check `failed`, `discovery_failed`, `metadata_only`, `indexed_text`, `sqlite_history`, `unscanned` and any decode warnings. `prefiltered` counts files ruled out for the query. When this count is positive, the coverage status says that the raw prefilter skipped JSON validation for those files. Metadata-only records can still supply titles and workspace paths.
 
@@ -146,7 +146,7 @@ python3 scripts/pickup.py show 'codex://threads/<full-session-id>'
 
 Returns an outline of user prompts, shortened recent turns, tool call summaries, and available errors or background task logs. When several files share a session ID, use the record UID with an `@` suffix from the candidate list or ambiguity message.
 
-Open local Antigravity, Codex, Claude Code, Qoder, Kimi Code, and MiniMax Code subagents by ID. Keyword searches and recent lists default to main sessions. Add `--include-subagents` to include subagents. Kimi Code subagent UIDs include the parent session ID, as in `kimi:<session-id>/agent-0`. MiniMax Code `worker` / `verifier` task sessions use their full `mvs_...` ID and can also be opened as `minimax:<id>`.
+Open local Antigravity, Codex, Claude Code, Qoder, Kimi Code, and MiniMax Code subagents by ID. Keyword searches and recent lists default to main sessions. Add `--include-subagents` to include subagents; during keyword search, linked subagent hits fold under their parent session when the parent is present, with a direct `open match` command for the child. Kimi Code subagent UIDs include the parent session ID, as in `kimi:<session-id>/agent-0`. MiniMax Code `worker` / `verifier` task sessions use their full `mvs_...` ID and can also be opened as `minimax:<id>`.
 
 ### 3. Read deeper on demand (`read`)
 
@@ -156,6 +156,8 @@ python3 scripts/pickup.py read '<uid>' --all
 
 # Read a specific turn range spotted in the outline
 python3 scripts/pickup.py read '<uid>' --turns 8-20
+python3 scripts/pickup.py read '<uid>' --turns 12 --context 2
+python3 scripts/pickup.py read '<uid>' --grep 'keyword' --context 1
 
 # Search across dialogue and retained tool records inside one session
 python3 scripts/pickup.py read '<uid>' --grep 'build'

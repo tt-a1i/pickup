@@ -103,9 +103,9 @@ def _view_flags(operation, options):
             flags.append("--all-branches")
         return flags
     flags = []
-    for key in ("all", "turns", "grep", "with_tools", "all_branches"):
+    for key in ("all", "turns", "grep", "context", "with_tools", "all_branches"):
         value = options.get(key)
-        if not value:
+        if value is None or value is False or value == "":
             continue
         flag = "--" + key.replace("_", "-")
         if value is True:

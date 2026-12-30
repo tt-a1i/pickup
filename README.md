@@ -132,7 +132,7 @@ python3 scripts/pickup.py --exclude '<完整会话ID或候选UID>'
 - 可直接用 `pickup <关键词>` 或 `pickup --query TEXT` 搜索。搜索命令名时用 `pickup --query list` 或 `pickup --query search`，搜索以短横线开头的词时用 `pickup search -- -flag`。
 - 搜索和列表会排除所有继承的调用方会话 ID，也支持用 `--exclude` 额外排除。已知父会话 ID 时，可直接用 `show` 或 `read` 打开。Claude Code 调用方可用 hook 输入的 `session_id` 设置 `CLAUDE_SESSION_ID`。 [Claude Code hooks](https://code.claude.com/docs/en/hooks#common-input-fields)
 - 关键词命中会显示来源角色、轮次和文本片段，帮助判断候选是否符合线索。`--agent` 在发现阶段就限制来源。
-- `--project` 匹配工作区路径，`--since` 匹配本地日期当天或之后修改的记录。对已有工作区路径的会话，这两个筛选可以在读取正文前缩小范围。`--model` 匹配 Codex、Antigravity、Claude Code、Qoder 和 MiniMax Code 正文里记录的模型名，包含曾切换模型的会话。如果 Codex rollout 没有记录模型，pickup 会使用对应 store 的 SQLite 线程记录补全模型名。MiniMax Code 从 token usage 表读取模型，并以列元数据为准。
+- `--repo <dir>` 自动聚合指定 Git 仓库及其所有关联 worktree（非 Git 目录则精确匹配该目录及其子目录）；`--project` 按路径子串筛选；`--since` 支持 `YYYY-MM-DD` 本地日期或相对时长（如 `7d`、`24h`、`30m`）。对已有工作区路径的会话，这些筛选可以在读取正文前缩小范围。`--model` 匹配 Codex、Antigravity、Claude Code、Qoder 和 MiniMax Code 正文里记录的模型名，包含曾切换模型的会话。如果 Codex rollout 没有记录模型，pickup 会使用对应 store 的 SQLite 线程记录补全模型名。MiniMax Code 从 token usage 表读取模型，并以列元数据为准。
 - 标题、工作区名和对话中的原句优先。较晚的用户消息如果引用了命中的会话 ID，或复述了早期助手回复中的一段内容，就会降低排序。候选里的 `open match` 命令可打开命中轮次或工具结果片段。
 - `Scan coverage` 输出到 stderr。查看 `failed`、`discovery_failed`、`metadata_only`、`indexed_text`、`sqlite_history`、`unscanned` 和解析告警。`prefiltered` 统计预筛选已排除的文件。该计数大于零时，覆盖状态会注明预筛选跳过了这些文件的 JSON 验证。只有元数据的记录仍可用来确认标题和工作区。
 
@@ -148,7 +148,7 @@ python3 scripts/pickup.py show 'codex://threads/<完整会话ID>'
 
 输出包含用户提问大纲、最近几轮的缩略对话、简短的工具调用摘要与可用的错误或后台任务日志。如果多个文件记录了同一个会话 ID，使用候选或错误提示里带有 `@` 后缀的记录 UID 打开对应文件。
 
-本机有记录的 Antigravity、Codex、Claude Code、Qoder、Kimi Code 和 MiniMax Code 子代理可以用 ID 直接打开。关键词搜索和最近列表默认查看主会话，加 `--include-subagents` 会同时查找子代理。Kimi Code 子代理的 UID 包含父会话 ID，例如 `kimi:<session-id>/agent-0`。MiniMax Code 的 `worker` / `verifier` 等任务会话使用完整 `mvs_...` ID，也可用 `minimax:<id>` 直接打开。
+本机有记录的 Antigravity、Codex、Claude Code、Qoder、Kimi Code 和 MiniMax Code 子代理可以用 ID 直接打开。关键词搜索和最近列表默认查看主会话，加 `--include-subagents` 会同时查找子代理；在关键词搜索中，已知父会话的子代理命中会自动折叠归属在父会话条目下，并附带直达子代理的 `open match` 命令。Kimi Code 子代理的 UID 包含父会话 ID，例如 `kimi:<session-id>/agent-0`。MiniMax Code 的 `worker` / `verifier` 等任务会话使用完整 `mvs_...` ID，也可用 `minimax:<id>` 直接打开。
 
 ### 第三步：按需深读或全文通读（`read`）
 
@@ -158,6 +158,8 @@ python3 scripts/pickup.py read '<uid>' --all
 
 # 只展开大纲里关心的某几轮
 python3 scripts/pickup.py read '<uid>' --turns 8-20
+python3 scripts/pickup.py read '<uid>' --turns 12 --context 2
+python3 scripts/pickup.py read '<uid>' --grep '关键词' --context 1
 
 # 在该会话的对话与保留的工具输出中定向搜索关键词
 python3 scripts/pickup.py read '<uid>' --grep 'build'

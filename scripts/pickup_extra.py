@@ -96,7 +96,8 @@ def discover_kimi(root=None, on_error=None, *, include_subagents=False):
                     # Agent IDs such as agent-0 are local to their parent session.
                     found.append(dict(raw_id=f'{parent_id}/{agent.name}' if subagent else parent_id,
                                       path=wire, mtime=wire.stat().st_mtime, cwd=obj.get('cwd') or '',
-                                      title=obj.get('title') or '', is_subagent=subagent))
+                                      title=obj.get('title') or '', is_subagent=subagent,
+                                      parent_id=parent_id if subagent else ''))
                 except OSError:
                     report('Cannot inspect session transcript')
     return found
@@ -212,8 +213,19 @@ def antigravity_indexed_messages(path, session_id, *, chunks=None):
     return [(role, text, None) for _, _, role, text in sorted(messages, key=lambda entry: entry[:2])]
 
 
-def discover_codex_history(path, state_path, file_ids, *, on_error=None, catalog_models=None, automated_ids=None):
-    catalog, children = {}, set()
+def _codex_parent_id(source_data, edge_parent=''):
+    if isinstance(source_data, dict):
+        sub = source_data.get('subagent')
+        if isinstance(sub, dict):
+            spawn = sub.get('thread_spawn')
+            if isinstance(spawn, dict) and isinstance(spawn.get('parent_thread_id'), str) and spawn['parent_thread_id']:
+                return spawn['parent_thread_id']
+    return edge_parent or ''
+
+
+def discover_codex_history(path, state_path, file_ids, *, on_error=None, catalog_models=None, automated_ids=None,
+                           parent_ids=None):
+    catalog, child_parents = {}, {}
     if state_path is not None:
         try:
             with closing(open_readonly_db(state_path)) as conn:
@@ -222,7 +234,16 @@ def discover_codex_history(path, state_path, file_ids, *, on_error=None, catalog
                 select = ', '.join(field if field in columns else 'NULL' for field in fields)
                 catalog = {row[0]: row[1:] for row in conn.execute(f'SELECT {select} FROM threads')}
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'thread_spawn_edges'").fetchone():
-                    children = {row[0] for row in conn.execute('SELECT child_thread_id FROM thread_spawn_edges')}
+                    edge_cols = {row[1] for row in conn.execute('PRAGMA table_info(thread_spawn_edges)')}
+                    if 'parent_thread_id' in edge_cols:
+                        child_parents = {
+                            row[0]: row[1] or ''
+                            for row in conn.execute('SELECT child_thread_id, parent_thread_id FROM thread_spawn_edges')
+                        }
+                    else:
+                        child_parents = {
+                            row[0]: '' for row in conn.execute('SELECT child_thread_id FROM thread_spawn_edges')
+                        }
         except (OSError, sqlite3.Error):
             if on_error:
                 on_error('codex', 'SQLite thread metadata unavailable; reading history without it')
@@ -250,8 +271,11 @@ def discover_codex_history(path, state_path, file_ids, *, on_error=None, catalog
         except (ValueError, TypeError):
             source_data = source
         is_automated = source_data == 'exec' or originator == 'codex_exec'
+        parent_id = _codex_parent_id(source_data, child_parents.get(sid, ''))
         if catalog_models is not None and model:
             catalog_models.setdefault(sid, model)
+        if parent_ids is not None and parent_id:
+            parent_ids.setdefault(sid, parent_id)
         if sid in file_ids:
             if automated_ids is not None and is_automated:
                 automated_ids.add(sid)
@@ -264,8 +288,9 @@ def discover_codex_history(path, state_path, file_ids, *, on_error=None, catalog
                              mtime=updated or (stamp or 0) / 1000,
                              cwd=cwd or '', title=title or '', stored_model=model or '',
                              is_automated=is_automated,
-                             is_subagent=bool(sid in children or agent_role
-                                              or isinstance(source_data, dict) and 'subagent' in source_data)))
+                             is_subagent=bool(sid in child_parents or agent_role
+                                              or isinstance(source_data, dict) and 'subagent' in source_data),
+                             parent_id=parent_id))
     return sessions
 
 
